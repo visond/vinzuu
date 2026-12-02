@@ -7,6 +7,7 @@
   const $ = (id) => document.getElementById(id);
   let meta = null;
   let signedInEmail = null; // the admin using this page (no Remove admin on their own row)
+  let signedInName = '';    // for the welcome card on the overview
   let categories = [];
   let makes = [];          // the model lineup, for the car pickers
   let prefill = null;      // set when jumping from the "missing parts" report to the add form
@@ -15,25 +16,33 @@
   // The session cookie of the signed-in admin account authorises every call.
   const call = (path, opts = {}) => api(path, opts);
 
+  // [key, label, render, sidebar icon], in sidebar order; GROUPS puts headings between them.
   const TABS = [
-    ['overview', 'Overview', renderOverview],
-    ['applications', 'Applications', renderApplications],
-    ['reports', 'Reports', renderReports],
-    ['parts', 'Parts', renderParts],
-    ['shops', 'Shops', renderShops],
-    ['garages', 'Garages', renderGarages],
-    ['customers', 'Customers', renderCustomers],
-    ['bookings', 'Bookings', renderBookings],
-    ['reviews', 'Reviews', renderReviews],
-    ['fitment', 'Part numbers', renderFitment],
-    ['gaps', 'Missing parts', renderGaps],
-    ['cars', 'Cars', renderCars],
-    ['log', 'Admin log', renderLog],
+    ['overview', 'Overview', renderOverview, 'overview'],
+    ['applications', 'Applications', renderApplications, 'inbox'],
+    ['reports', 'Reports', renderReports, 'flag'],
+    ['shops', 'Shops', renderShops, 'store'],
+    ['garages', 'Garages', renderGarages, 'wrench'],
+    ['customers', 'Customers', renderCustomers, 'users'],
+    ['parts', 'Parts', renderParts, 'box'],
+    ['fitment', 'Part numbers', renderFitment, 'hash'],
+    ['gaps', 'Missing parts', renderGaps, 'missing'],
+    ['cars', 'Cars', renderCars, 'car'],
+    ['bookings', 'Bookings', renderBookings, 'calendar'],
+    ['reviews', 'Reviews', renderReviews, 'star'],
+    ['log', 'Admin log', renderLog, 'log'],
+  ];
+  const GROUPS = [
+    ['Dashboard', ['overview', 'applications', 'reports']],
+    ['Businesses and people', ['shops', 'garages', 'customers']],
+    ['Catalogue', ['parts', 'fitment', 'gaps', 'cars']],
+    ['Activity', ['bookings', 'reviews', 'log']],
   ];
 
   init();
 
   async function init() {
+    Dash.init();
     $('login-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       const status = $('login-status');
@@ -58,20 +67,32 @@
 
   async function openConsole(user) {
     signedInEmail = user && user.email;
+    signedInName = String((user && user.name) || '').trim().split(/\s+/)[0] || String(signedInEmail || '').split('@')[0];
     ({ categories, makes } = await api('/api/catalog'));
     $('admin-account').replaceChildren(accountMenu(user, 'admin'));
     $('admin-switch').replaceChildren(portalSwitch(user, 'admin') || '');
     $('login').hidden = true;
     $('console').hidden = false;
-    $('tabs').replaceChildren(...TABS.map(([key, label]) => h('button', {
-      type: 'button', role: 'tab', id: `tab-${key}`, text: label, onclick: () => showTab(key),
-    })));
+    Dash.on();
+    Dash.nav(GROUPS.map(([label, keys]) => ({ label, items: keys.map((k) => { const t = TABS.find(([key]) => key === k); return [k, t[1], t[3]]; }) })), showTab);
     const wanted = location.hash.slice(1);
     showTab(TABS.some(([k]) => k === wanted) ? wanted : 'overview');
   }
 
+  /** Counts beside Applications, Reports and Parts in the sidebar, so waiting work is seen from any section. */
+  async function refreshBadges() {
+    try {
+      const s = await call('/api/admin/stats');
+      Dash.badge('applications', s.pending_applications);
+      Dash.badge('reports', s.open_reports, 'warn');
+      Dash.badge('parts', s.pending_part_requests);
+    } catch (err) { /* the counts are a convenience only */ }
+  }
+
   async function showTab(key) {
     for (const [k] of TABS) $(`tab-${k}`).setAttribute('aria-selected', String(k === key));
+    Dash.active(TABS.find(([k]) => k === key)[1], key);
+    refreshBadges();
     history.replaceState(null, '', `#${key}`);
     const panel = $('panel');
     panel.replaceChildren(h('p', { class: 'muted', text: 'Loading…' }));
@@ -105,7 +126,7 @@
   async function renderOverview() {
     const [s, activity] = await Promise.all([call('/api/admin/stats'), call('/api/admin/activity?weeks=12')]);
     // label is [singular, plural], so "1 booking request" and "2 booking requests" both read right.
-    const stat = (n, [one, many], tone) => h('div', { class: `stat${tone && n ? ` stat-${tone}` : ''}` }, h('b', { text: String(n) }), h('span', { text: n === 1 ? one : many }));
+    const stat = (n, labels, tone, iconName) => Dash.stat(n, labels, tone && n ? tone : null, iconName);
     const tally = (title, rows) => h('div', {},
       h('h3', { text: title }),
       dataTable([{ label: 'Value', key: 'label' }, { label: 'Cars', key: 'n', num: true }], rows));
@@ -114,21 +135,33 @@
       s.open_reports ? [`${s.open_reports} customer ${s.open_reports === 1 ? 'report is' : 'reports are'} open.`, 'Look into reports', 'reports'] : null,
       s.pending_part_requests ? [`${s.pending_part_requests} part ${s.pending_part_requests === 1 ? 'request is' : 'requests are'} waiting.`, 'Check part requests', 'parts'] : null,
     ].filter(Boolean);
+    const hour = new Date().getHours();
+    const hello = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
     return h('div', {},
-      todo.length ? h('div', { class: 'note-box todo-box' }, ...todo.map(([msg, btn, tab]) => h('p', {}, `${msg} `,
-        h('button', { class: 'link-btn', type: 'button', text: btn, onclick: () => showTab(tab) })))) : null,
+      h('div', { class: 'dash-hero' },
+        h('span', { class: 'dash-hero-icon', 'aria-hidden': 'true' }, Dash.icon(todo.length ? 'inbox' : 'check')),
+        h('div', { class: 'dash-hero-text' },
+          h('p', { class: 'dash-hero-kicker', text: 'Vinzuu admin' }),
+          h('h2', { text: `${hello}, ${signedInName}` }),
+          todo.length
+            ? h('ul', { class: 'dash-todo todo-box' }, ...todo.map(([msg, btn, tab]) => h('li', {}, `${msg} `,
+              h('button', { class: 'link-btn', type: 'button', text: btn, onclick: () => showTab(tab) }))))
+            : h('p', { class: 'muted', text: 'Nothing is waiting for you right now. New applications, reports and part requests will show up here.' })),
+        h('div', { class: 'dash-hero-actions' },
+          h('button', { class: 'btn btn-primary btn-small', type: 'button', text: 'Post a part', onclick: () => showTab('parts') }),
+          h('button', { class: 'btn btn-secondary btn-small', type: 'button', text: 'Download data', onclick: () => $('downloads').scrollIntoView({ behavior: 'smooth', block: 'start' }) }))),
       h('div', { class: 'stat-grid' },
-        stat(s.pending_applications, ['application waiting', 'applications waiting'], 'new'),
-        stat(s.open_reports, ['open report', 'open reports'], 'warn'),
-        stat(s.pending_part_requests, ['part request waiting', 'part requests waiting'], 'new'),
-        stat(s.customers, ['customer', 'customers']),
-        stat(s.vehicles, ['registered car', 'registered cars']),
-        stat(s.bookings, ['booking', 'bookings']),
-        stat(s.live_listings, ['part in stock', 'parts in stock']),
-        stat(s.shops, ['shop', 'shops']), stat(s.garages, ['garage', 'garages']),
-        stat(s.suspended, ['business suspended', 'businesses suspended'], 'warn'),
-        stat(s.reviews, ['review', 'reviews']),
-        stat(s.fitment_rows, ['part number row', 'part number rows'])),
+        stat(s.pending_applications, ['application waiting', 'applications waiting'], 'new', 'inbox'),
+        stat(s.open_reports, ['open report', 'open reports'], 'warn', 'flag'),
+        stat(s.pending_part_requests, ['part request waiting', 'part requests waiting'], 'new', 'plus'),
+        stat(s.customers, ['customer', 'customers'], null, 'users'),
+        stat(s.vehicles, ['registered car', 'registered cars'], null, 'car'),
+        stat(s.bookings, ['booking', 'bookings'], null, 'calendar'),
+        stat(s.live_listings, ['part in stock', 'parts in stock'], null, 'box'),
+        stat(s.shops, ['shop', 'shops'], null, 'store'), stat(s.garages, ['garage', 'garages'], null, 'wrench'),
+        stat(s.suspended, ['business suspended', 'businesses suspended'], 'warn', 'pause'),
+        stat(s.reviews, ['review', 'reviews'], null, 'star'),
+        stat(s.fitment_rows, ['part number row', 'part number rows'], null, 'hash')),
       meta && meta.demo ? h('p', { class: 'note-box', text: 'These numbers include demo cars, shops and bookings. Do not quote them in your thesis until you have cleared the demo data.' }) : null,
 
       h('h2', { text: 'The last 12 weeks' }),
@@ -217,7 +250,7 @@
     ['customers', 'Accounts'], ['reviews', 'Reviews'], ['reports', 'Reports']];
   const csvLink = (what, label) => h('a', { class: 'btn btn-secondary btn-small', href: `/api/admin/export/${what}.csv`, download: '' }, `⤓ ${label || 'Download CSV'}`);
   function downloadsBox() {
-    return h('div', { class: 'panel downloads' },
+    return h('div', { class: 'panel downloads', id: 'downloads' },
       h('h2', { text: 'Download data' }),
       h('p', { class: 'muted', text: 'CSV files open in Excel or Google Sheets, for example for your thesis appendix. Downloads are kept in the admin log.' }),
       h('div', { class: 'btn-row' }, ...EXPORTS.map(([w, l]) => csvLink(w, l))));
