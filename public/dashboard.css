@@ -326,3 +326,9 @@ body.dash { background: var(--bg); color: var(--ink); }
 .dash #downloads { scroll-margin-top: 92px; }
 .dash .view-banner { margin: 0 0 14px; }
 .dash .table-scroll + .btn, .dash .table-scroll + p > .btn { margin-top: 12px; }
+
+/* Shown while the page checks whether someone is signed in, instead of the sign-in form. */
+.dash-checking { display: grid; justify-items: center; gap: 12px; padding: 64px 16px; text-align: center; }
+.dash-spinner { width: 36px; height: 36px; border-radius: 50%; border: 3px solid var(--line); border-top-color: var(--yellow); animation: dash-spin 0.8s linear infinite; }
+@keyframes dash-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .dash-spinner { animation-duration: 2.4s; } }
