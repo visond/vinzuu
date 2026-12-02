@@ -22,27 +22,29 @@
   let catalog = null;
   let meta = null;
 
+  // [key, label, render, sidebar icon, sidebar group]
   const SHOP_TABS = [
-    ['overview', 'Overview', shopOverview],
-    ['parts', 'My parts', shopParts],
-    ['request', 'Request a part', shopRequest],
-    ['bookings', 'Bookings', shopBookings],
-    ['lookup', 'Look up a car', lookupTab],
-    ['reviews', 'Reviews', () => reviewsTab('shop')],
-    ['profile', 'Profile', shopProfile],
+    ['overview', 'Overview', shopOverview, 'overview', 'Dashboard'],
+    ['bookings', 'Bookings', shopBookings, 'calendar', 'Dashboard'],
+    ['parts', 'My parts', shopParts, 'tag', 'Parts'],
+    ['request', 'Request a part', shopRequest, 'plus', 'Parts'],
+    ['lookup', 'Look up a car', lookupTab, 'search', 'Parts'],
+    ['reviews', 'Reviews', () => reviewsTab('shop'), 'star', 'My shop'],
+    ['profile', 'Profile', shopProfile, 'user', 'My shop'],
   ];
   const GARAGE_TABS = [
-    ['overview', 'Overview', garageOverview],
-    ['jobs', 'Jobs', garageJobs],
-    ['services', 'Services and prices', garageServices],
-    ['reviews', 'Reviews', () => reviewsTab('garage')],
-    ['profile', 'Profile', garageProfile],
+    ['overview', 'Overview', garageOverview, 'overview', 'Dashboard'],
+    ['jobs', 'Jobs', garageJobs, 'briefcase', 'Dashboard'],
+    ['services', 'Services and prices', garageServices, 'coins', 'My garage'],
+    ['reviews', 'Reviews', () => reviewsTab('garage'), 'star', 'My garage'],
+    ['profile', 'Profile', garageProfile, 'user', 'My garage'],
   ];
   const tabsFor = () => (side === 'shop' ? SHOP_TABS : GARAGE_TABS);
 
   init();
 
   async function init() {
+    Dash.init();
     document.querySelectorAll('[data-sign-out]').forEach((b) => b.addEventListener('click', signOut));
     $('login-form').addEventListener('submit', onLogin);
     document.querySelectorAll('[data-side]').forEach((b) => b.addEventListener('click', () => openSide(b.dataset.side)));
@@ -95,6 +97,11 @@
 
   function show(id) {
     for (const s of ['login', 'not-business', 'choose', 'pick', 'console']) $(s).hidden = s !== id;
+    Dash.on(id === 'console');
+    if (id !== 'console') {
+      $('dash-crumb').textContent = 'Sellers & Garages';
+      $('dash-title').textContent = { login: 'Sign in', 'not-business': 'Customer account', choose: 'Choose a side', pick: 'Open a shop or garage' }[id];
+    }
   }
 
   function showAccount(user) {
@@ -158,9 +165,12 @@
     store.set(SIDE_KEY, side, 'sessionStorage');
     show('console');
     renderHead();
-    $('tabs').replaceChildren(...tabsFor().map(([key, label]) => h('button', {
-      type: 'button', role: 'tab', id: `tab-${key}`, text: label, onclick: () => showTab(key),
-    })));
+    const groups = [];
+    for (const [key, label, , iconName, group] of tabsFor()) {
+      if (!groups.length || groups[groups.length - 1].label !== group) groups.push({ label: group, items: [] });
+      groups[groups.length - 1].items.push([key, label, iconName]);
+    }
+    Dash.nav(groups, showTab);
     const wanted = location.hash.slice(1);
     showTab(tabsFor().some(([k]) => k === wanted) ? wanted : 'overview');
   }
@@ -169,6 +179,8 @@
     const biz = me[side];
     $('side-label').textContent = side === 'shop' ? 'Parts shop' : 'Garage';
     $('biz-name').textContent = biz.name;
+    $('dash-crumb').textContent = biz.name;
+    $('biz-hero-icon').replaceChildren(Dash.icon(side === 'shop' ? 'store' : 'wrench'));
     const sub = [];
     if (side === 'shop') {
       sub.push(biz.vetted
@@ -189,6 +201,7 @@
 
   async function showTab(key) {
     for (const [k] of tabsFor()) $(`tab-${k}`).setAttribute('aria-selected', String(k === key));
+    Dash.active(tabsFor().find(([k]) => k === key)[1], `${side}:${key}`);
     history.replaceState(null, '', `#${key}`);
     const panel = $('panel');
     panel.replaceChildren(h('p', { class: 'muted', text: 'Loading…' }));
@@ -215,8 +228,7 @@
       }))))));
   }
   const c0 = (r, columns) => (columns.rowClass ? columns.rowClass(r) : null);
-  const stat = (n, [one, many], tone) => h('div', { class: `stat${tone ? ` stat-${tone}` : ''}` },
-    h('b', { text: String(n) }), h('span', { text: n === 1 ? one : many }));
+  const stat = (n, labels, tone, iconName) => Dash.stat(n, labels, tone, iconName);
 
   /** "14 Oct, 09:30" from the server's UTC timestamps. */
   function fmtWhen(ts) {
@@ -267,10 +279,10 @@
     const waiting = requests.filter((r) => r.status === 'pending').length;
     return h('div', {},
       h('div', { class: 'stat-grid' },
-        stat(onSale, ['part on sale', 'parts on sale']),
-        stat(out, ['part out of stock', 'parts out of stock'], out ? 'warn' : null),
-        stat(fresh, ['new booking', 'new bookings'], fresh ? 'new' : null),
-        stat(waiting, ['request waiting for vinzuu', 'requests waiting for vinzuu'])),
+        stat(onSale, ['part on sale', 'parts on sale'], null, 'tag'),
+        stat(out, ['part out of stock', 'parts out of stock'], out ? 'warn' : null, 'box'),
+        stat(fresh, ['new booking', 'new bookings'], fresh ? 'new' : null, 'calendar'),
+        stat(waiting, ['request waiting for vinzuu', 'requests waiting for vinzuu'], null, 'clock')),
       out ? h('p', { class: 'note-box' }, `${out} of your parts ${out === 1 ? 'is' : 'are'} out of stock, so customers cannot see ${out === 1 ? 'it' : 'them'}. `,
         h('button', { class: 'link-btn', type: 'button', text: 'Update stock', onclick: () => showTab('parts') })) : null,
       h('h2', { text: 'Latest bookings' }),
@@ -639,10 +651,10 @@
     const done = jobs.filter((j) => j.garage_status === 'done').length;
     return h('div', {},
       h('div', { class: 'stat-grid' },
-        stat(fresh.length, ['new job request', 'new job requests'], fresh.length ? 'new' : null),
-        stat(todays.length, ['job today', 'jobs today']),
-        stat(week.length, ['job this week', 'jobs this week']),
-        stat(done, ['job done', 'jobs done'])),
+        stat(fresh.length, ['new job request', 'new job requests'], fresh.length ? 'new' : null, 'inbox'),
+        stat(todays.length, ['job today', 'jobs today'], null, 'clock'),
+        stat(week.length, ['job this week', 'jobs this week'], null, 'calendar'),
+        stat(done, ['job done', 'jobs done'], null, 'check')),
       !services.length ? h('p', { class: 'note-box' }, 'Add your labour prices so customers know the cost before they book. ',
         h('button', { class: 'link-btn', type: 'button', text: 'Add prices', onclick: () => showTab('services') })) : null,
       fresh.length ? h('p', { class: 'note-box' }, `${fresh.length} ${fresh.length === 1 ? 'customer is' : 'customers are'} waiting for your answer. `,
