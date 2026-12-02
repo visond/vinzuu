@@ -65,6 +65,7 @@ Turso, a hosted database that speaks the same SQL as the local file. On your lap
    | `ADMIN_TOKEN` | another long random string |
    | `SEED_DEMO` | `false` for real data only (leave it out to load the demo shops and part numbers) |
    | `GOOGLE_CLIENT_ID` | optional, for Google sign-in |
+   | `ANTHROPIC_API_KEY` | optional, turns on the "Ask Vinzuu" car help chat (see Car help chat) |
 
 4. **Region.** Under **Settings > Functions**, set the function region close to your Turso database (each
    page asks the database a few questions, so the two should be near each other).
@@ -115,6 +116,28 @@ button starts working automatically. It works on `localhost`, so you can test it
 The client ID is not a secret (it is visible in the page), so there is no client secret to store.
 The server verifies every Google sign-in token itself, checking the signature against Google's
 published public keys, rather than trusting whatever the browser sends; see `lib/auth.js`.
+
+## Car help chat ("Ask Vinzuu")
+
+Every customer page has an **Ask Vinzuu** button in the bottom-right corner. It opens a chat where
+visitors ask about Kia, Hyundai and Toyota cars and simple mechanics questions (warning lights, noises,
+service intervals). The browser sends the conversation to `POST /api/chat`; the server (`lib/chat.js`)
+checks it and asks Claude, Anthropic's AI model, with a system prompt that keeps it to cars, tells it
+never to invent part numbers or prices, and sends anything unsafe (brakes, steering, overheating) to a
+garage. Unrelated questions get a polite "I can only help with car questions".
+
+**Turning it on.** It needs an Anthropic API key, which is pay per use:
+1. Sign in at https://console.anthropic.com, add a few dollars of credit under **Billing**, and create a
+   key under **API keys**.
+2. Locally: put `ANTHROPIC_API_KEY=sk-ant-...` in `.env` and restart. Online: add `ANTHROPIC_API_KEY` in
+   Vercel under **Settings > Environment Variables**, then redeploy.
+
+The key stays on the server and never reaches the browser or the repository. Until it is set (or if the
+account runs out of credit) the chat shows "assistant not available yet" with links to find parts and
+book a garage, instead of an error. It uses Claude Haiku 5.5, the low-cost model ($0.10 per million tokens
+read and $0.50 per million written, roughly 750,000 words each, so a typical question costs well under a US cent); `CHAT_MODEL`
+picks another model. Each visitor may send 12 questions a minute, and only the last 16 messages of a
+chat are sent, so one long chat can't run up the bill.
 
 ## Try it with the demo data
 

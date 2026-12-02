@@ -13,6 +13,7 @@ const express = require('express');
 const { connectDb, prepareDb, tx, addFitmentIfNew, seedDemo, isDemo, DEMO_VIN, DEMO_ADMIN, DEMO_BUSINESS_PASSWORD } = require('./db');
 const alg = require('./lib/algorithms');
 const auth = require('./lib/auth');
+const chat = require('./lib/chat');
 const { findCompatible, fitsForVehicle, logGap, resolveListings, buildCatalog } = require('./lib/matching');
 const { withLineup } = require('./lib/lineup');
 const { csvToFitment } = require('./lib/fitmentcsv');
@@ -241,6 +242,24 @@ function createApp(db, config = {}) {
   });
 
   const limitWrites = rateLimit(cfg.writeLimit);
+
+  // ---- "Ask Vinzuu" car help chat (lib/chat.js) ----
+  // Tests pass config.chat; otherwise it is on when ANTHROPIC_API_KEY is set.
+  const carChat = config.chat || chat.createChat();
+  const limitChat = rateLimit(config.chatLimit || { windowMs: 60_000, max: 12 });
+  app.get('/api/chat/status', (req, res) => res.json({ available: carChat.available }));
+  app.post('/api/chat', limitChat, async (req, res) => {
+    try {
+      const out = await carChat.ask(req.body && req.body.messages);
+      if (!out.available) return res.status(503).json({ unavailable: true, error: 'The assistant is not available yet.' });
+      res.json({ reply: out.reply });
+    } catch (err) {
+      if (err instanceof chat.ChatInputError) return res.status(400).json({ error: err.message });
+      console.error('chat failed:', err.status || '', err.message);
+      const { status, ...body } = chat.chatErrorMessage(err);
+      res.status(status).json(body);
+    }
+  });
 
   // ----- auth helpers -----
   // Each account has a role. An admin runs the platform and is the only one who posts parts. A
