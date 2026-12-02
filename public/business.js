@@ -96,7 +96,7 @@
   }
 
   function show(id) {
-    for (const s of ['login', 'not-business', 'choose', 'pick', 'console']) $(s).hidden = s !== id;
+    for (const s of ['checking', 'login', 'not-business', 'choose', 'pick', 'console']) $(s).hidden = s !== id;
     Dash.on(id === 'console');
     if (id !== 'console') {
       $('dash-crumb').textContent = 'Sellers & Garages';

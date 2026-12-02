@@ -44,7 +44,11 @@
     </header>
 
     <main class="dash-content" id="dash-content">
-    <section id="login" class="wrap" aria-labelledby="login-title">
+    <section id="checking" class="wrap dash-checking" role="status" aria-live="polite">
+      <span class="dash-spinner" aria-hidden="true"></span>
+      <p class="muted">Checking your sign-in…</p>
+    </section>
+    <section id="login" class="wrap" aria-labelledby="login-title" hidden>
       <h2 id="login-title">Admin sign in</h2>
       <form id="login-form" class="panel" novalidate>
         <div class="field">

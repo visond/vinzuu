@@ -59,10 +59,23 @@
     $('sign-out').addEventListener('click', async () => {
       try { await api('/api/auth/logout', { method: 'POST' }); } finally { location.reload(); }
     });
-    try { meta = await api('/api/meta'); $('demo-banner').hidden = !meta.demo; } catch (err) { /* optional */ }
-    const { user } = await api('/api/auth/me').catch(() => ({ user: null }));
-    if (user && user.role === 'admin') await openConsole(user);
-    else if (user && user.role === 'business') location.href = '/business.html';
+    // The sign-in form stays hidden until we know nobody is signed in, so an admin who is already
+    // signed in never sees it flash up while the page checks.
+    // Both requests run at once; the sections need meta, so the console opens after both.
+    const [{ user }] = await Promise.all([
+      api('/api/auth/me').catch(() => ({ user: null })),
+      api('/api/meta').then((m) => { meta = m; $('demo-banner').hidden = !m.demo; }).catch(() => { /* optional */ }),
+    ]);
+    if (user && user.role === 'admin') {
+      try { await openConsole(user); } catch (err) { showLogin(err.message); }
+    } else if (user && user.role === 'business') location.href = '/business.html';
+    else showLogin();
+  }
+
+  function showLogin(message) {
+    $('checking').hidden = true;
+    $('login').hidden = false;
+    if (message) setStatus($('login-status'), message, 'error');
   }
 
   async function openConsole(user) {
@@ -71,6 +84,7 @@
     ({ categories, makes } = await api('/api/catalog'));
     $('admin-account').replaceChildren(accountMenu(user, 'admin'));
     $('admin-switch').replaceChildren(portalSwitch(user, 'admin') || '');
+    $('checking').hidden = true;
     $('login').hidden = true;
     $('console').hidden = false;
     Dash.on();
