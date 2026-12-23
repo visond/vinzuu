@@ -26,6 +26,8 @@
     radius: '15',
     listings: [],
     locationNote: '',
+    records: null,      // this car's service record (owner only), from /api/vehicles/id/:id/service-records
+    packages: null,     // service packages for this car, from /api/packages
   };
 
   init();
@@ -49,6 +51,8 @@
 
     $('vin').addEventListener('input', (e) => { e.target.value = e.target.value.toUpperCase().replace(/\s/g, ''); });
     $('vin-form').addEventListener('submit', onVinSubmit);
+    $('start-help').replaceChildren(askUsLine('Your VIN doesn\'t work, or we can\'t find your car?',
+      () => ({ kind: 'car', vin: normalizeVin($('vin').value) || null })));
     $('part-q').addEventListener('input', renderPartList);
     $('all-parts').addEventListener('click', () => showAllParts($('all-parts').getAttribute('aria-expanded') !== 'true'));
 
@@ -245,8 +249,12 @@
     renderGarageHero();
     state.fits = null;
     showAllParts(false);
+    state.records = null;
+    state.packages = null;
     loadFits();
     renderInspection();
+    loadRecords();
+    loadPackages();
     loadShopsNear();
     loadMyBookings();
     if (state.wantedPart) {
@@ -403,54 +411,245 @@
           h('button', { class: 'btn btn-small gh-change', type: 'button', text: 'Change car', onclick: changeCar })))));
   }
 
-  // Usual service intervals from the makers' owner's manuals for normal driving. Without the car's
-  // service history these are estimates counted from 0 km, and the section says so.
-  const INSPECTIONS = [
-    { name: 'Engine oil', km: 10000, months: 12, category: 'Engine Oil' },
-    { name: 'Oil filter', km: 10000, months: 12, category: 'Oil Filter' },
-    { name: 'Front brake pads', km: 30000, months: 24, category: 'Front Brake Pad' },
-    { name: 'Rear brake pads', km: 40000, months: 36, category: 'Rear Brake Pad' },
-    { name: 'Air filter', km: 20000, months: 24, category: 'Air Filter' },
-    { name: 'Battery', months: 36, category: 'Battery' },
-    { name: 'Wiper blades', months: 12, category: 'Wiper Blade' },
-  ];
+  // ---------------------------------------------------------------- service reminders
 
-  /** A service schedule: each item's interval and, with a mileage, how far along it is. */
+  // The usual intervals for each item come from the server (lib/garagecare.js), the same list the
+  // service record and the packages use. Without a record they are counted from 0 km, and the
+  // section says so; with one, from the last time the owner (or a garage) changed it.
+  const items = () => state.meta.service_items || [];
+  const DAY_MS = 86_400_000;
+  const todayIso = () => new Date(Date.now() + 2 * 3600_000).toISOString().slice(0, 10); // Kigali date
+  const addMonths = (iso, n) => { const d = new Date(`${iso}T00:00:00Z`); d.setUTCMonth(d.getUTCMonth() + n); return d.toISOString().slice(0, 10); };
+  const dayFmt = (iso) => new Date(`${iso}T12:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+  const monthFmt = (iso) => new Date(`${iso}T12:00:00Z`).toLocaleDateString('en-GB', { month: 'short', year: 'numeric', timeZone: 'UTC' });
+  const canKeepRecord = () => !!state.vehicle && (state.vehicle.mine || state.vehicle.created_at != null);
+
+  async function loadRecords() {
+    const id = state.vehicle.id;
+    if (!canKeepRecord()) return;
+    try {
+      const { records } = await api(`/api/vehicles/id/${enc(id)}/service-records`);
+      if (!state.vehicle || state.vehicle.id !== id) return;
+      state.records = records;
+      renderInspection();
+      renderPackages();
+    } catch (err) { /* reminders still show the usual intervals */ }
+  }
+
+  /** Where one item stands: 'good', 'soon', 'now' (or 'estimate' / 'unknown' without a record). */
+  function itemStatus(item) {
+    const km = state.vehicle.mileage_km;
+    const last = (state.records || []).find((r) => r.item === item.key) || null;
+    if (last) {
+      const dueKm = item.km && last.mileage_km != null ? last.mileage_km + item.km : null;
+      const dueOn = addMonths(last.done_on, item.months);
+      const today = todayIso();
+      const byKm = dueKm != null && km != null ? (km - last.mileage_km) / item.km : 0;
+      const span = Date.parse(dueOn) - Date.parse(last.done_on);
+      const byTime = span > 0 ? (Date.parse(today) - Date.parse(last.done_on)) / span : 0;
+      const used = Math.max(byKm, byTime, 0);
+      const level = used >= 1 ? 'now' : used >= 0.85 || Date.parse(dueOn) - Date.parse(today) <= 30 * DAY_MS ? 'soon' : 'good';
+      return { level, last, used, dueKm, dueOn };
+    }
+    if (item.km && km != null) {
+      const used = (km % item.km) / item.km;
+      return { level: used >= 0.85 ? 'soon' : 'estimate', used, dueKm: (Math.floor(km / item.km) + 1) * item.km, last: null };
+    }
+    return { level: 'unknown', last: null };
+  }
+  const LEVELS = { good: ['Good', 'ok'], soon: ['Due soon', 'soon'], now: ['Change now', 'now'] };
+
+  /** The service schedule: each item's interval and, with a record or a mileage, how far along it is. */
   function renderInspection() {
     const v = state.vehicle;
+    if (!v || !state.meta) return;
     const km = v.mileage_km;
-    const rows = INSPECTIONS.map((item, i) => {
+    const keep = canKeepRecord();
+    const statuses = new Map(items().map((item) => [item.key, itemStatus(item)]));
+    const rows = items().map((item, i) => {
+      const st = statuses.get(item.key);
       const every = [item.km ? kmFmt(item.km) : null, `${item.months} months`].filter(Boolean).join(' or ');
-      let meter = null;
-      if (item.km && km != null) {
-        const done = (km % item.km) / item.km;
-        const next = (Math.floor(km / item.km) + 1) * item.km;
-        const soon = done >= 0.85;
+      let middle;
+      if (st.level === 'unknown') {
+        middle = h('span', { class: 'sched-next muted', text: km != null || !item.km ? (keep ? 'Add when you last changed it' : 'Check by date') : 'Add mileage to track' });
+      } else {
         const fill = h('span', {});
-        fill.style.width = `${Math.max(4, Math.round(done * 100))}%`;
-        meter = h('div', { class: `sched-meter${soon ? ' due' : ''}` },
-          h('div', { class: 'sched-bar', role: 'img', 'aria-label': `${Math.round(done * 100)}% of the way to the next change` }, fill),
-          h('span', { class: 'sched-next', text: soon ? `Due soon, at ${kmFmt(next)}` : `Next at ${kmFmt(next)}` }));
+        fill.style.width = `${Math.max(4, Math.min(100, Math.round(st.used * 100)))}%`;
+        const due = st.dueKm != null && st.dueOn ? `by ${kmFmt(st.dueKm)} or ${monthFmt(st.dueOn)}`
+          : st.dueOn ? `by ${monthFmt(st.dueOn)}` : `at ${kmFmt(st.dueKm)}`;
+        const nextText = st.last
+          ? `${st.level === 'now' ? 'Was due' : 'Next'} ${due}`
+          : st.level === 'soon' ? `Due soon, at ${kmFmt(st.dueKm)}` : `Next at ${kmFmt(st.dueKm)}`;
+        middle = h('div', { class: `sched-meter${st.level === 'soon' || st.level === 'now' ? ' due' : ''}${st.level === 'now' ? ' over' : ''}` },
+          h('div', { class: 'sched-bar', role: 'img', 'aria-label': `${Math.min(100, Math.round(st.used * 100))}% of the way to the next change` }, fill),
+          h('span', { class: 'sched-next', text: nextText }),
+          st.last ? h('span', { class: 'sched-last', text: `Changed ${dayFmt(st.last.done_on)}${st.last.mileage_km != null ? ` at ${kmFmt(st.last.mileage_km)}` : ''}${st.last.source === 'garage' ? ' by a garage' : ''}` }) : null);
       }
       const fit = fitFor(item.category);
       const cat = state.catalog.categories.find((c) => c.name === item.category);
-      return h('li', { class: 'sched-row', hidden: i >= 4 },
-        h('div', { class: 'sched-name' }, h('strong', { text: item.name }), h('span', { text: `Every ${every}` })),
-        meter || h('span', { class: 'sched-next muted', text: km != null || !item.km ? 'Check by date' : 'Add mileage to track' }),
-        cat && (!fit || fit.fit !== 'none') ? h('button', { class: 'btn btn-secondary btn-small', type: 'button', text: 'Shop', 'aria-label': `Shop ${item.name.toLowerCase()}`, onclick: () => pickCategory(cat) }) : h('span', {}));
+      const pill = LEVELS[st.last ? st.level : st.level === 'soon' ? 'soon' : ''];
+      return h('li', { class: 'sched-row', hidden: i >= 4 && st.level !== 'soon' && st.level !== 'now' },
+        h('div', { class: 'sched-name' },
+          h('strong', {}, item.name, pill ? h('span', { class: `sched-pill sched-pill-${pill[1]}`, text: pill[0] }) : null),
+          h('span', { text: `Every ${every}` })),
+        middle,
+        h('div', { class: 'sched-actions' },
+          cat && (!fit || fit.fit !== 'none') ? h('button', { class: 'btn btn-secondary btn-small', type: 'button', text: 'Shop', 'aria-label': `Shop ${item.name.toLowerCase()}`, onclick: () => pickCategory(cat) }) : null,
+          keep ? h('button', { class: 'btn-link small', type: 'button', text: 'I changed it', 'aria-label': `I changed the ${item.name.toLowerCase()}`, onclick: () => openRecordForm(item) }) : null));
     });
-    const more = h('button', { class: 'btn btn-secondary', type: 'button', text: 'View full schedule', onclick: () => {
+    const hiddenRows = rows.filter((r) => r.hidden);
+    const more = hiddenRows.length ? h('button', { class: 'btn btn-secondary', type: 'button', text: 'View full schedule', onclick: () => {
       rows.forEach((r) => { r.hidden = false; });
       more.remove();
-    } });
+    } }) : null;
+    const due = [...statuses.values()].filter((st) => st.level === 'now').length;
+    const soon = [...statuses.values()].filter((st) => st.level === 'soon').length;
+    const hasRecord = (state.records || []).length > 0;
+    const sub = hasRecord
+      ? 'Counted from your service record and your mileage. Tap "I changed it" when you replace something.'
+      : km != null
+        ? `Counted from ${kmFmt(km)} with the usual intervals.${keep ? ' Tap "I changed it" for anything you replaced recently, and we\'ll count from then.' : ' If you replaced something recently, go by your service record.'}`
+        : v.mine || v.created_at != null ? 'Add your mileage above to see when each one is due.' : 'The usual service intervals for this car.';
     $('inspection').replaceChildren(
       h('div', { class: 'g-head' }, h('div', {},
         h('h2', { id: 'inspection-title', class: 'g-title', text: 'Service schedule' }),
-        h('p', { class: 'g-sub', text: km != null
-          ? `Counted from ${kmFmt(km)} with the usual intervals. If you replaced something recently, go by your service record.`
-          : v.mine || v.created_at != null ? 'Add your mileage above to see when each one is due.' : 'The usual service intervals for this car.' }))),
+        h('p', { class: 'g-sub', text: sub })),
+        due || soon ? h('p', { class: 'sched-summary' },
+          due ? h('span', { class: 'sched-pill sched-pill-now', text: `${due} to change now` }) : null,
+          soon ? h('span', { class: 'sched-pill sched-pill-soon', text: `${soon} due soon` }) : null) : null),
       h('ul', { class: 'sched' }, ...rows),
-      h('div', { class: 'g-more' }, more));
+      more || hasRecord ? h('div', { class: 'g-more' }, more,
+        hasRecord ? h('button', { class: 'btn btn-quiet', type: 'button', text: 'Service history', onclick: openHistory }) : null) : null);
+  }
+
+  /** "I changed it": the date (today by default) and the mileage then, for one or more items. */
+  function openRecordForm(item) {
+    const dlg = $('booking-dialog');
+    const v = state.vehicle;
+    const status = h('p', { class: 'status', role: 'status', 'aria-live': 'polite' });
+    const date = h('input', { id: 'sr-date', type: 'date', max: todayIso(), value: todayIso(), required: true });
+    const km = h('input', { id: 'sr-km', type: 'number', inputMode: 'numeric', min: 0, max: 2000000, value: v.mileage_km ?? '', placeholder: 'For example 45000' });
+    const boxes = items().map((x) => h('label', { class: 'check-row' },
+      h('input', { type: 'checkbox', value: x.key, checked: x.key === item.key || (item.key === 'engine_oil' && x.key === 'oil_filter') }), h('span', { text: x.name })));
+    dlg.replaceChildren(h('div', { class: 'dialog-body' },
+      h('h2', { id: 'booking-title', text: `I changed the ${item.name.toLowerCase()}` }),
+      h('p', { class: 'muted', text: 'Saved to this car\'s service record, so the reminders count from now. Only you see it.' }),
+      h('fieldset', { class: 'plain-fieldset' }, h('legend', { text: 'What was changed' }), h('div', { class: 'check-grid' }, ...boxes)),
+      h('div', { class: 'field' }, h('label', { for: 'sr-date', text: 'When' }), date),
+      h('div', { class: 'field' }, h('label', { for: 'sr-km' }, 'Mileage then', h('span', { class: 'need', text: 'Optional' })),
+        h('div', { class: 'unit-input' }, km, h('span', { text: 'km' })),
+        h('p', { class: 'hint', text: 'The number on the odometer. It makes the reminders more accurate.' })),
+      status,
+      h('div', { class: 'dialog-actions' },
+        h('button', { class: 'btn btn-primary', type: 'button', text: 'Save', onclick: async () => {
+          const chosen = boxes.map((b) => b.querySelector('input')).filter((x) => x.checked).map((x) => x.value);
+          if (!chosen.length) return setStatus(status, 'Tick what was changed.', 'error');
+          if (!date.value) return setStatus(status, 'Choose the date.', 'error');
+          try {
+            const res = await api(`/api/vehicles/id/${enc(v.id)}/service-records`, { method: 'POST', body: { items: chosen, done_on: date.value, mileage_km: km.value || null } });
+            state.records = res.records;
+            if (res.vehicle && state.vehicle && state.vehicle.id === res.vehicle.id) { state.vehicle = { ...state.vehicle, ...res.vehicle }; renderGarageHero(); }
+            closeDialog(dlg);
+            renderInspection();
+            renderPackages();
+          } catch (err) { setStatus(status, err.message, 'error'); }
+        } }),
+        h('button', { class: 'btn btn-quiet', type: 'button', text: 'Cancel', onclick: () => closeDialog(dlg) }))));
+    showDialog(dlg);
+    date.focus();
+  }
+
+  /** Everything in the service record, newest first, with a way to remove a mistake. */
+  function openHistory() {
+    const dlg = $('booking-dialog');
+    const name = (key) => (items().find((x) => x.key === key) || { name: key }).name;
+    const draw = () => {
+      const list = state.records || [];
+      dlg.replaceChildren(h('div', { class: 'dialog-body' },
+        h('h2', { id: 'booking-title', text: 'Service history' }),
+        h('p', { class: 'muted', text: `${vehicleTitle(state.vehicle)}. Jobs a garage marks as done on Vinzuu are added for you.` }),
+        list.length ? h('ul', { class: 'history-list' }, ...list.map((r) => h('li', {},
+          h('div', {}, h('strong', { text: name(r.item) }),
+            h('span', { class: 'small muted', text: `${dayFmt(r.done_on)}${r.mileage_km != null ? ` · ${kmFmt(r.mileage_km)}` : ''}${r.source === 'garage' ? ' · by a garage on Vinzuu' : ''}` })),
+          h('button', { class: 'link-btn small', type: 'button', text: 'Remove', 'aria-label': `Remove ${name(r.item)} on ${dayFmt(r.done_on)}`, onclick: async () => {
+            try {
+              state.records = (await api(`/api/vehicles/id/${enc(state.vehicle.id)}/service-records/${r.id}`, { method: 'DELETE' })).records;
+              draw(); renderInspection(); renderPackages();
+            } catch (err) { alert(err.message); }
+          } })))) : h('p', { class: 'muted', text: 'Nothing recorded yet.' }),
+        h('div', { class: 'dialog-actions' }, h('button', { class: 'btn btn-primary', type: 'button', text: 'Close', onclick: () => closeDialog(dlg) }))));
+    };
+    draw();
+    showDialog(dlg);
+  }
+
+  // ---------------------------------------------------------------- service packages
+
+  async function loadPackages() {
+    const id = state.vehicle.id;
+    $('packages').replaceChildren(h('div', { class: 'g-head' }, h('div', {},
+      h('h2', { id: 'packages-title', class: 'g-title', text: 'Service packages' }), h('p', { class: 'g-sub', text: 'Finding prices for your car…' }))));
+    const q = new URLSearchParams({ vehicle_id: id });
+    if (state.coords) { q.set('lat', state.coords.lat); q.set('lon', state.coords.lon); }
+    try {
+      const data = await api(`/api/packages?${q}`);
+      if (!state.vehicle || state.vehicle.id !== id) return;
+      state.packages = data;
+    } catch (err) {
+      state.packages = { error: err.message };
+    }
+    renderPackages();
+  }
+
+  function renderPackages() {
+    const data = state.packages;
+    const box = $('packages');
+    if (!data || !state.vehicle) return;
+    const head = h('div', { class: 'g-head' }, h('div', {},
+      h('h2', { id: 'packages-title', class: 'g-title', text: 'Service packages' }),
+      h('p', { class: 'g-sub', text: `The parts that fit your ${state.vehicle.model} and the fitting, at one price. Choose a garage and a time that suits you.` })));
+    if (data.error) return box.replaceChildren(head, h('p', { class: 'muted', text: 'We could not load the packages right now. Refresh the page to try again.' }));
+    const statusOf = (p) => {
+      const levels = p.items.map((key) => { const it = items().find((x) => x.key === key); return it ? itemStatus(it).level : null; });
+      return levels.includes('now') ? 'now' : levels.includes('soon') ? 'soon' : null;
+    };
+    const card = (p) => {
+      const due = statusOf(p);
+      const partLine = (x) => h('li', {},
+        h('span', { text: x.part_category }),
+        x.listing_id ? h('span', { class: 'muted', text: [x.oe_number ? `part no. ${x.oe_number}` : x.universal_spec, x.shop_name].filter(Boolean).join(' · ') })
+          : h('span', { class: 'pk-missing', text: 'No shop has one that fits yet' }));
+      return h('article', { class: `pk-card${p.available ? '' : ' off'}` },
+        h('div', { class: 'pk-top' }, h('h3', { text: p.name }), due ? h('span', { class: `sched-pill sched-pill-${LEVELS[due][1]}`, text: LEVELS[due][0] }) : null),
+        h('p', { class: 'pk-about', text: p.about }),
+        h('ul', { class: 'pk-parts' }, ...p.parts.map(partLine),
+          h('li', {}, h('span', { text: 'Fitting' }), h('span', { class: 'muted', text: p.garages.length ? `at ${p.garages.length} ${p.garages.length === 1 ? 'garage' : 'garages'}` : 'No garage lists this job yet' }))),
+        p.available
+          ? h('div', { class: 'pk-foot' },
+            h('div', { class: 'pk-price' }, h('span', { class: 'small muted', text: 'From, with fitting' }), h('b', {}, rwf.format(p.from_total_rwf), ' ', h('small', { text: 'RWF' }))),
+            h('button', { class: 'btn btn-primary', type: 'button', text: 'Book', 'aria-label': `Book ${p.name}`, onclick: () => openPackage(p) }))
+          : h('div', { class: 'pk-foot' }, askUsLine(null, () => ({ kind: 'part', vehicle_id: state.vehicle.id, part_category: p.missing_parts[0] || null,
+            message: `I would like the ${p.name.toLowerCase()} for my ${vehicleTitle(state.vehicle)}.` }), 'Ask us about it')));
+    };
+    const groups = data.groups.map((g) => [g, data.packages.filter((p) => p.when === g.key)]).filter(([, list]) => list.length);
+    box.replaceChildren(head, ...groups.map(([g, list]) => h('div', { class: 'pk-group' },
+      h('h3', { class: 'pk-group-title' }, g.name, h('span', { text: ` ${g.sub}` })),
+      h('div', { class: 'pk-grid' }, ...list.map(card)))),
+    h('p', { class: 'small muted', text: 'Standard-size parts (oil, wipers, batteries) are checked against your car by the garage before fitting. Prices are the shops\' and garages\' own and may change.' }));
+  }
+
+  function openPackage(p) {
+    const partsText = p.parts.map((x) => x.part_category.toLowerCase()).join(' and ');
+    openBookingFlow({
+      title: `Book: ${p.name}`,
+      summary: `${p.parts.map((x) => `${x.part_category} from ${x.shop_name}`).join(', ')}. Price includes fitting.`,
+      garages: p.garages,
+      priceFor: (g) => ({ text: `${fmtRwf(g.total_rwf)} in total`, sub: `Parts ${fmtRwf(p.parts_total_rwf)} + fitting ${fmtRwf(g.labour_rwf)}${g.minutes ? ` (about ${g.minutes} min)` : ''}` }),
+      submit: (body) => api('/api/packages/book', { method: 'POST', body: {
+        ...body, vehicle_id: state.vehicle.id, package_key: p.key, listing_ids: p.parts.map((x) => x.listing_id),
+      } }),
+      noGarage: `No garage lists fitting ${partsText} yet.`,
+    });
   }
 
   async function loadShopsNear() {
@@ -484,7 +683,9 @@
   }
 
   function bookingItem(b) {
-    const slot = b.garage_time ? new Date(b.garage_time.replace(' ', 'T')).toLocaleString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+    const fmtSlot = (t) => (t ? new Date(t.replace(' ', 'T')).toLocaleString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '');
+    const slot = fmtSlot(b.garage_time);
+    const waiting = b.garage_status === 'requested' && b.wanted_time ? `You asked for ${fmtSlot(b.wanted_time)}. Waiting for the garage to confirm` : null;
     const side = (who, name, statusText, review, target) => h('div', { class: 'bk-side' },
       h('span', { class: 'bk-who', text: who }), h('strong', { text: name }),
       h('span', { class: 'small muted', text: statusText }),
@@ -493,13 +694,14 @@
       b.reported && b.reported[target] ? h('span', { class: 'small muted bk-reported', text: 'You reported a problem. The vinzuu team is looking into it.' })
         : h('button', { class: 'link-btn small bk-report', type: 'button', text: 'Report a problem', onclick: () => openReportForm({ booking_id: b.id, target }, name) }));
     return h('li', { class: 'booking-item' },
-      h('div', { class: 'bk-head' }, h('strong', { text: b.part_category ? `${b.part_category}${b.oe_number ? ` (${b.oe_number})` : ''}` : 'Repair' }),
+      h('div', { class: 'bk-head' }, h('strong', {}, b.part_category ? `${b.part_category}${b.oe_number ? ` (${b.oe_number})` : ''}` : 'Repair',
+        b.package_name ? h('span', { class: 'bk-package', text: b.package_name }) : null),
         h('span', { class: 'small muted', text: `${b.year} ${b.make} ${b.model} · booked ${String(b.created_at).slice(0, 10)}` })),
       h('div', { class: 'bk-sides' },
         b.shop_name ? side('Part from', b.shop_name, b.admin_note && b.shop_status === 'cancelled' ? `Cancelled by vinzuu: ${b.admin_note}`
           : BOOKING_SHOP[b.shop_status] || b.shop_status, b.review.shop, 'shop') : null,
         b.garage_name ? side('Fitted by', b.garage_name,
-          b.garage_status === 'accepted' ? `Booked for ${slot}` : b.garage_status === 'declined' ? (/^Cancelled by vinzuu/.test(b.garage_note || '') ? b.garage_note : `Declined: ${b.garage_note || ''}`) : (BOOKING_GARAGE[b.garage_status] || b.garage_status),
+          b.garage_status === 'accepted' ? `Booked for ${slot}` : waiting || (b.garage_status === 'declined' ? (/^Cancelled by vinzuu/.test(b.garage_note || '') ? b.garage_note : `Declined: ${b.garage_note || ''}`) : (BOOKING_GARAGE[b.garage_status] || b.garage_status)),
           b.review.garage, 'garage') : null));
   }
 
@@ -608,7 +810,8 @@
       h('p', { class: 'vv-help', text: maker
         ? 'If this is not your car, the VIN was probably typed wrong. Check it against your registration card.'
         : 'This usually means a character was typed wrong. If you have checked it and it matches your papers, you can carry on and choose the maker yourself.' }),
-      h('div', { class: 'vv-actions' }, maker ? yes : recheck, maker ? recheck : yes)));
+      h('div', { class: 'vv-actions' }, maker ? yes : recheck, maker ? recheck : yes),
+      askUsLine('Not sure, or your car is not right?', () => ({ kind: 'car', vin }))));
     showStep('confirm');
     (maker ? yes : recheck).focus({ preventScroll: true });
 
@@ -649,7 +852,8 @@
       h('p', { class: 'vv-help', text: car
         ? 'If this is not your car, the number was probably typed wrong. Check it against your registration card.'
         : 'We know the most common Toyota chassis codes, and this one is not on our list yet. If it matches your papers, carry on and choose the details yourself.' }),
-      h('div', { class: 'vv-actions' }, car ? yes : recheck, car ? recheck : yes)));
+      h('div', { class: 'vv-actions' }, car ? yes : recheck, car ? recheck : yes),
+      askUsLine('Not sure, or your car is not right?', () => ({ kind: 'car', vin: frame }))));
     showStep('confirm');
     (car ? yes : recheck).focus({ preventScroll: true });
 
@@ -822,7 +1026,8 @@
       f.status,
       h('div', { class: 'form-actions' },
         h('button', { class: 'btn btn-primary', type: 'submit', text: 'Continue' }),
-        h('button', { class: 'btn btn-quiet', type: 'button', text: 'Back', onclick: () => showVerify(vin, d) })));
+        h('button', { class: 'btn btn-quiet', type: 'button', text: 'Back', onclick: () => showVerify(vin, d) })),
+      askUsLine('Your model or engine is not in the list?', () => ({ kind: 'car', vin })));
 
     function onSubmit(event) {
       event.preventDefault();
@@ -1039,7 +1244,7 @@
         h('p', { class: 'unlisted-group', text: g }),
         h('div', { class: 'unlisted-list' }, ...list.map(({ c }) => h('button', {
           class: 'chip-btn', type: 'button', 'aria-pressed': String(state.category === c.name), text: c.name, onclick: () => pickCategory(c),
-        })))])) : '');
+        })))])) : '', askUsLine(`Can't find the part you need for your ${v.model}?`, () => ({ kind: 'part', vehicle_id: v.id })));
   }
 
   /** [[key, items], …] in first-seen order. */
@@ -1164,6 +1369,7 @@
         },
       }), status);
     }
+    box.push(askUsLine('Need it sooner?', () => ({ kind: 'part', vehicle_id: state.vehicle.id, part_category: s.part_category })));
     $('results').replaceChildren(...box);
     $('results-status').textContent = s.message || '';
     focusResults();
@@ -1226,7 +1432,7 @@
           : `No shop within ${state.radius} km has this in stock.` }),
         state.radius !== 'any'
           ? h('button', { class: 'btn btn-secondary', type: 'button', text: 'Search any distance', onclick: () => { state.radius = 'any'; loadListings(); } })
-          : null));
+          : askUsLine('We can ask the shops for you.', () => ({ kind: 'part', vehicle_id: state.vehicle.id, part_category: state.category }))));
     } else {
       parts.push(h('ul', { class: 'results' }, ...state.listings.map(resultRow)));
     }
@@ -1320,70 +1526,228 @@
     if (typeof dlg.close === 'function') dlg.close(); else dlg.removeAttribute('open');
   }
 
+  /** Book a part's installation: the garages near you, with each one's fitting price for it. */
   async function openBooking(listing) {
     const dlg = $('booking-dialog');
     dlg.replaceChildren(h('div', { class: 'dialog-body' }, h('h2', { id: 'booking-title', text: 'Book installation' }), h('p', { class: 'muted', text: 'Finding garages near you…' })));
     showDialog(dlg);
-
     let garages = [];
     try {
       const q = new URLSearchParams({ radius_km: 'any' });
       if (state.coords) { q.set('lat', state.coords.lat); q.set('lon', state.coords.lon); }
       garages = (await api(`/api/garages/nearby?${q}`)).garages;
-    } catch (err) { /* handled below */ }
+    } catch (err) { /* handled in the flow */ }
+    // Garages with a fixed fitting price for this part come first.
+    const labour = (g) => (g.services || []).find((s) => s.part_category === listing.part_category);
+    garages = [...garages].sort((a, b) => (!labour(a)) - (!labour(b)));
+    openBookingFlow({
+      title: 'Book installation',
+      summary: `${listing.part_category} from ${listing.shop_name}, ${fmtRwf(listing.price_rwf)}`,
+      garages,
+      priceFor: (g) => (labour(g)
+        ? { text: `Fitting ${fmtRwf(labour(g).price_rwf)}`, sub: `${fmtRwf(labour(g).price_rwf + listing.price_rwf)} in total with the part` }
+        : { text: 'Fitting price on request', sub: 'The garage tells you the price when it confirms.' }),
+      submit: (body) => api('/api/bookings', { method: 'POST', body: { ...body, vehicle_id: state.vehicle.id, shop_listing_id: listing.listing_id } }),
+      noGarage: 'We could not load garages right now. Close this and try again.',
+    });
+  }
 
+  /**
+   * Everything to book a garage on one screen: the garage, then a day from the next two weeks
+   * and a free hour that day, then a phone number. The garage confirms the hour (or offers another).
+   *   priceFor(garage) -> { text, sub }; submit(body) -> the server's answer (with whatsapp links).
+   */
+  function openBookingFlow({ title, summary, garages, priceFor, submit, noGarage }) {
+    const dlg = $('booking-dialog');
+    dlg.classList.add('wide');
+    dlg.addEventListener('close', () => dlg.classList.remove('wide'), { once: true });
+    const pick = { garage: garages[0] || null, date: null, time: null };
+    const slotsCache = new Map();
     const status = h('p', { class: 'status', role: 'status', 'aria-live': 'polite' });
     const phoneInput = h('input', { id: 'b-phone', type: 'tel', inputMode: 'tel', autocomplete: 'tel', placeholder: '+250 788 123 456' });
-    const note = h('textarea', { id: 'b-note', maxLength: 300, placeholder: 'For example: I can come after 5pm' });
+    const note = h('textarea', { id: 'b-note', maxLength: 300, rows: 2, placeholder: 'For example: the car makes a noise when braking' });
+    const whenBox = h('div', { class: 'bk-when', 'aria-live': 'polite' });
+    const totalLine = h('p', { class: 'bk-total' });
 
-    // Each garage shows its rating and, when it has one, its fixed labour price for this part.
-    const labour = (g) => (g.services || []).find((s) => s.part_category === listing.part_category);
-    const garageChoices = garages.map((g, i) => h('label', { class: 'garage-option' },
-      h('input', { type: 'radio', name: 'garage', value: String(g.id), checked: i === 0 }),
-      h('span', {}, h('strong', { text: g.name }),
-        g.rating && g.rating.count ? h('span', { class: 'sub go-rating' }, starsEl(g.rating.average), ` ${g.rating.average} (${g.rating.count})`) : null,
-        h('span', { class: 'small muted sub', text: `${g.distance_km} km away. ${g.specialties || ''}` }),
-        labour(g) ? h('span', { class: 'sub go-price' }, `Fitting: ${fmtRwf(labour(g).price_rwf)}`,
-          h('span', { class: 'muted', text: ` · total with the part ${fmtRwf(labour(g).price_rwf + listing.price_rwf)}` })) : null)));
+    const garageList = h('div', { class: 'bk-garages', role: 'radiogroup', 'aria-label': 'Choose a garage' }, ...garages.map((g, i) => {
+      const price = priceFor(g);
+      return h('label', { class: 'garage-option' },
+        h('input', { type: 'radio', name: 'garage', value: String(g.id), checked: i === 0, onchange: () => { pick.garage = g; pick.date = null; pick.time = null; drawWhen(); drawTotal(); } }),
+        h('span', {}, h('strong', { text: g.name }),
+          g.rating && g.rating.count ? h('span', { class: 'sub go-rating' }, starsEl(g.rating.average), ` ${g.rating.average} (${g.rating.count})`) : null,
+          h('span', { class: 'small muted sub', text: `${g.distance_km} km away${g.address ? `, ${g.address}` : ''}` }),
+          h('span', { class: 'sub go-price' }, price.text, price.sub ? h('span', { class: 'muted', text: ` · ${price.sub}` }) : null)));
+    }));
+
+    function drawTotal() {
+      const parts = [pick.garage ? pick.garage.name : null, pick.time ? `${dayLabel(pick.date, true)}, ${pick.time}` : null].filter(Boolean);
+      totalLine.textContent = pick.garage ? `${parts.join(' · ')} · ${priceFor(pick.garage).text}` : '';
+    }
+
+    async function drawWhen() {
+      const g = pick.garage;
+      if (!g) return whenBox.replaceChildren();
+      whenBox.replaceChildren(h('p', { class: 'muted small', text: 'Finding free times…' }));
+      let data = slotsCache.get(g.id);
+      if (!data) {
+        try { data = await api(`/api/garages/${enc(g.id)}/slots`); slotsCache.set(g.id, data); } catch (err) { data = null; }
+      }
+      if (pick.garage !== g) return; // another garage was chosen meanwhile
+      if (!data) {
+        whenBox.replaceChildren(h('p', { class: 'small muted', text: 'We could not load this garage\'s free times. Send the request and the garage will propose a time.' }));
+        return;
+      }
+      const days = data.days;
+      if (!pick.date) pick.date = (days.find((d) => d.slots.some((x) => x.free)) || days[0]).date;
+      const day = days.find((d) => d.date === pick.date);
+      const strip = h('div', { class: 'day-strip', role: 'group', 'aria-label': 'Day' }, ...days.map((d) => {
+        const free = d.slots.filter((x) => x.free).length;
+        return h('button', {
+          type: 'button', class: 'day-btn', 'aria-pressed': String(d.date === pick.date), disabled: !free,
+          'aria-label': `${dayLabel(d.date, true)}${free ? `, ${free} free ${free === 1 ? 'time' : 'times'}` : !d.open ? ', closed' : d.slots.length ? ', fully booked' : ', no times left'}`,
+          onclick: () => { pick.date = d.date; pick.time = null; drawWhen(); drawTotal(); },
+        }, h('span', { class: 'day-name', text: dayLabel(d.date) }), h('b', { text: String(Number(d.date.slice(8))) }),
+        h('span', { class: 'day-free', text: free ? `${free} free` : !d.open ? 'Closed' : d.slots.length ? 'Full' : 'No times' }));
+      }));
+      const slots = day && day.slots.length
+        ? h('div', { class: 'slot-grid', role: 'group', 'aria-label': `Times on ${dayLabel(pick.date, true)}` }, ...day.slots.map((x) => h('button', {
+          type: 'button', class: 'slot-btn', disabled: !x.free, 'aria-pressed': String(pick.time === x.time), text: x.time,
+          'aria-label': `${x.time}${x.free ? '' : ', taken'}`,
+          onclick: () => { pick.time = x.time; whenBox.querySelectorAll('.slot-btn').forEach((b) => b.setAttribute('aria-pressed', String(b.textContent === x.time))); drawTotal(); },
+        })))
+        : h('p', { class: 'small muted', text: 'No free times this day.' });
+      whenBox.replaceChildren(strip, slots,
+        h('p', { class: 'small muted', text: data.hours_assumed
+          ? 'This garage hasn\'t listed its opening hours, so these are the usual ones (Monday to Saturday, 8:00 to 17:00). It confirms the time with you.'
+          : `Open ${data.opening_hours}. The garage confirms the time with you, or offers another.` }));
+      // Keep the chosen day in view in the strip.
+      const on = strip.querySelector('[aria-pressed="true"]');
+      if (on && on.scrollIntoView) on.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
 
     const form = h('form', { novalidate: true, onsubmit: async (event) => {
       event.preventDefault();
-      const chosen = dlg.querySelector('input[name="garage"]:checked');
-      if (!chosen) return setStatus(status, 'Choose a garage.', 'error');
-      if (!phoneInput.value.trim()) return setStatus(status, 'Enter your phone number so the garage can reach you.', 'error');
+      if (!pick.garage) return setStatus(status, 'Choose a garage.', 'error');
+      const hasSlots = slotsCache.has(pick.garage.id);
+      if (hasSlots && !pick.time) return setStatus(status, 'Choose a day and a time.', 'error');
+      if (!phoneInput.value.trim()) { setStatus(status, 'Enter your phone number so the garage can reach you.', 'error'); return phoneInput.focus(); }
       setStatus(status, 'Saving your request…');
       try {
-        const res = await api('/api/bookings', { method: 'POST', body: {
-          vehicle_id: state.vehicle.id, customer_phone: phoneInput.value,
-          shop_listing_id: listing.listing_id, garage_id: Number(chosen.value), note: note.value || null,
-        } });
-        showBookingDone(dlg, res);
+        const res = await submit({
+          garage_id: pick.garage.id, customer_phone: phoneInput.value, note: note.value || null,
+          wanted_time: pick.time ? `${pick.date} ${pick.time}` : null,
+        });
+        showBookingDone(dlg, res, pick);
         loadMyBookings();
-      } catch (err) { setStatus(status, err.message, 'error'); }
+      } catch (err) {
+        setStatus(status, err.message, 'error');
+        if (err.status === 409) { slotsCache.delete(pick.garage.id); pick.time = null; drawWhen(); }
+      }
     } },
-      h('p', { class: 'muted', text: `${listing.part_category} from ${listing.shop_name}, ${fmtRwf(listing.price_rwf)}` }),
+      h('p', { class: 'muted', text: summary }),
       garages.length
-        ? h('fieldset', {}, h('legend', { text: 'Choose a garage' }), ...garageChoices)
-        : h('p', { class: 'status error', text: 'We could not load garages right now. Close this and try again.' }),
-      h('div', { class: 'field' }, h('label', { for: 'b-phone', text: 'Your phone number' }), phoneInput,
-        h('p', { class: 'hint', text: 'The garage and the shop will see this number.' })),
-      h('div', { class: 'field' }, h('label', { for: 'b-note', text: 'Note (optional)' }), note),
+        ? [h('h3', { class: 'bk-step', text: '1. Choose a garage' }), garageList,
+          h('h3', { class: 'bk-step', text: '2. Choose a day and time' }), whenBox,
+          h('h3', { class: 'bk-step', text: '3. Your details' })]
+        : [h('p', { class: 'status error', text: noGarage }), askUsLine('Want us to find a garage for you?', () => ({ kind: 'garage', vehicle_id: state.vehicle.id, message: `${title}: ${summary}` }))],
+      garages.length ? h('div', { class: 'field' }, h('label', { for: 'b-phone', text: 'Your phone number' }), phoneInput,
+        h('p', { class: 'hint', text: 'The garage and the shop will see this number.' })) : null,
+      garages.length ? h('div', { class: 'field' }, h('label', { for: 'b-note', text: 'Note (optional)' }), note) : null,
+      garages.length ? totalLine : null,
       status,
       h('div', { class: 'dialog-actions' },
-        h('button', { class: 'btn btn-primary', type: 'submit', text: 'Send request', disabled: !garages.length }),
+        garages.length ? h('button', { class: 'btn btn-primary', type: 'submit', text: 'Send request' }) : null,
         h('button', { class: 'btn btn-quiet', type: 'button', text: 'Cancel', onclick: () => closeDialog(dlg) })));
 
-    dlg.replaceChildren(h('div', { class: 'dialog-body' }, h('h2', { id: 'booking-title', text: 'Book installation' }), form));
-    phoneInput.focus();
+    dlg.replaceChildren(h('div', { class: 'dialog-body' }, h('h2', { id: 'booking-title', text: title }), form));
+    showDialog(dlg);
+    drawWhen();
+    drawTotal();
   }
 
-  function showBookingDone(dlg, res) {
+  /** "Today", "Tomorrow", "Fri"; long: "Friday 26 Dec". */
+  function dayLabel(iso, long = false) {
+    const today = todayIso();
+    const d = new Date(`${iso}T12:00:00Z`);
+    if (!long && iso === today) return 'Today';
+    if (!long && Date.parse(iso) - Date.parse(today) === DAY_MS) return 'Tmrw';
+    return d.toLocaleDateString('en-GB', long ? { weekday: 'long', day: 'numeric', month: 'short', timeZone: 'UTC' } : { weekday: 'short', timeZone: 'UTC' });
+  }
+
+  function showBookingDone(dlg, res, pick = {}) {
     dlg.replaceChildren(h('div', { class: 'dialog-body' },
       h('h2', { id: 'booking-title', text: 'Request saved' }),
+      pick.time ? h('p', { class: 'bk-done-when' }, 'You asked for ', h('strong', { text: `${dayLabel(pick.date, true)} at ${pick.time}` }),
+        pick.garage ? ` at ${pick.garage.name}. ` : '. ', 'The garage confirms it under My bookings.') : null,
       h('p', { text: 'Now send it on WhatsApp so the garage sees it straight away. Nothing is sent until you tap the button.' }),
       h('div', { class: 'dialog-actions' },
         res.whatsapp.garage ? h('a', { class: 'btn btn-primary', href: res.whatsapp.garage, target: '_blank', rel: 'noopener', text: 'Message the garage' }) : null,
         res.whatsapp.shop ? h('a', { class: 'btn btn-secondary', href: res.whatsapp.shop, target: '_blank', rel: 'noopener', text: 'Message the shop' }) : null,
         h('button', { class: 'btn btn-quiet', type: 'button', text: 'Close', onclick: () => closeDialog(dlg) }))));
+  }
+
+  // ---------------------------------------------------------------- "can't find it? ask us"
+
+  /** A one-line "Can't find it? Ask us" prompt. context() gives what we already know (the VIN
+   *  typed, the car, the part) at the moment it is tapped. */
+  function askUsLine(question, context, label = 'Ask us') {
+    return h('p', { class: 'ask-us' },
+      question ? h('span', { text: question }) : null,
+      h('button', { class: 'ask-us-btn', type: 'button', onclick: () => openAskUs(context()) }, helpIcon(), label));
+  }
+  function helpIcon() {
+    const t = document.createElement('template');
+    t.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M9.6 9.4a2.5 2.5 0 1 1 3.4 2.3c-.6.3-1 .8-1 1.5v.4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="16.8" r="1.2" fill="currentColor"/></svg>';
+    return t.content.firstChild;
+  }
+
+  const ASK_TITLES = {
+    car: 'Can\'t find your car?', part: 'Can\'t find your part?', garage: 'Need a garage?', other: 'Ask the Vinzuu team',
+  };
+  const ASK_PLACEHOLDERS = {
+    car: 'For example: my VIN is not accepted, or my model is not in the list.',
+    part: 'For example: I need a timing belt for this car.',
+    garage: 'For example: I need someone to fit it near Kicukiro.',
+    other: 'What do you need?',
+  };
+
+  function openAskUs(ctx = {}) {
+    const dlg = $('booking-dialog');
+    const kind = ctx.kind || 'other';
+    const status = h('p', { class: 'status', role: 'status', 'aria-live': 'polite' });
+    const msg = h('textarea', { id: 'ask-msg', maxLength: 500, rows: 4, placeholder: ASK_PLACEHOLDERS[kind], value: ctx.message || '' });
+    const phoneInput = h('input', { id: 'ask-phone', type: 'tel', inputMode: 'tel', autocomplete: 'tel', placeholder: '+250 788 123 456' });
+    const about = [
+      ctx.vin ? `VIN ${ctx.vin}` : null,
+      ctx.vehicle_id && state.vehicle ? vehicleTitle(state.vehicle) : null,
+      ctx.part_category || null,
+    ].filter(Boolean);
+    dlg.replaceChildren(h('div', { class: 'dialog-body' },
+      h('h2', { id: 'booking-title', text: ASK_TITLES[kind] }),
+      h('p', { class: 'muted', text: 'Tell us what you are looking for. A person on the Vinzuu team checks it and calls or messages you back, usually within a working day.' }),
+      about.length ? h('p', { class: 'ask-about' }, h('span', { class: 'small muted', text: 'We\'ll include: ' }), about.join(' · ')) : null,
+      h('div', { class: 'field' }, h('label', { for: 'ask-msg', text: 'Your question' }), msg),
+      h('div', { class: 'field' }, h('label', { for: 'ask-phone' }, 'Phone or WhatsApp number', state.user ? h('span', { class: 'need', text: 'Optional' }) : null), phoneInput,
+        h('p', { class: 'hint', text: state.user ? 'Leave it empty and we\'ll use your account\'s details.' : 'So we can answer you. Only the Vinzuu team sees it.' })),
+      status,
+      h('div', { class: 'dialog-actions' },
+        h('button', { class: 'btn btn-primary', type: 'button', text: 'Send question', onclick: async () => {
+          if (!msg.value.trim()) { setStatus(status, 'Write your question.', 'error'); return msg.focus(); }
+          if (!state.user && !phoneInput.value.trim()) { setStatus(status, 'Add your phone number so we can answer you.', 'error'); return phoneInput.focus(); }
+          try {
+            await api('/api/help-requests', { method: 'POST', body: {
+              kind, message: msg.value, phone: phoneInput.value || null, vin: ctx.vin || null,
+              vehicle_id: ctx.vehicle_id || null, part_category: ctx.part_category || null,
+            } });
+            dlg.querySelector('.dialog-body').replaceChildren(
+              h('h2', { id: 'booking-title', text: 'Question sent' }),
+              h('p', { text: 'Thank you. The Vinzuu team will get back to you, usually within a working day.' }),
+              h('div', { class: 'dialog-actions' }, h('button', { class: 'btn btn-primary', type: 'button', text: 'Close', onclick: () => closeDialog(dlg) })));
+          } catch (err) { setStatus(status, err.message, 'error'); }
+        } }),
+        h('button', { class: 'btn btn-quiet', type: 'button', text: 'Cancel', onclick: () => closeDialog(dlg) }),
+        h('button', { class: 'btn-link ask-chat', type: 'button', text: 'Or ask the Vinzuu chat', 'data-open-chat': true, onclick: () => closeDialog(dlg) }))));
+    showDialog(dlg);
+    msg.focus();
   }
 })();

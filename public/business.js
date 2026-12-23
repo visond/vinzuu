@@ -695,9 +695,11 @@
     const accept = () => {
       const when = h('input', { id: 'job-when', type: 'datetime-local', min: new Date().toISOString().slice(0, 16) });
       if (j.garage_time) when.value = j.garage_time.replace(' ', 'T');
+      else if (j.wanted_time) when.value = j.wanted_time.replace(' ', 'T');
       const status = statusEl();
       dialog('Accept this job', (close) => [
         h('p', { class: 'muted', text: `${partTitle(j)} on a ${carTitle(j)}.` }),
+        j.wanted_time && !j.garage_time ? h('p', { class: 'note-box', text: `The customer asked for ${fmtSlot(j.wanted_time)}. Keep it, or choose another time and tell them.` }) : null,
         field('When should the customer come?', when),
         status,
         h('div', { class: 'dialog-actions' },
@@ -732,7 +734,8 @@
         pill(GARAGE_STATUS, j.garage_status),
         h('span', { class: 'small muted', text: `Requested ${fmtWhen(j.created_at)}` })),
       j.garage_status === 'accepted' || j.garage_status === 'done' ? h('p', { class: 'job-when' }, icon('calendar'), fmtSlot(j.garage_time)) : null,
-      h('h3', { text: partTitle(j) }),
+      j.garage_status === 'requested' && j.wanted_time ? h('p', { class: 'job-when' }, icon('calendar'), `Asked for ${fmtSlot(j.wanted_time)}`) : null,
+      h('h3', {}, partTitle(j), j.package_name ? h('span', { class: 'bk-package', text: j.package_name }) : null),
       h('dl', { class: 'job-facts' },
         h('dt', { text: 'Car' }), h('dd', { text: [carTitle(j), j.engine, j.vin_masked ? `VIN ${j.vin_masked}` : null].filter(Boolean).join(' · ') }),
         j.shop_name ? h('dt', { text: 'Part from' }) : null,
