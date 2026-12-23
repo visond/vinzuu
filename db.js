@@ -283,6 +283,38 @@ CREATE TABLE IF NOT EXISTS bookings (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- An owner's own record of what was changed on their car and when ("oil changed on 3 May at
+-- 42,000 km"). item is a key from lib/garagecare.js SERVICE_ITEMS. The service reminders in
+-- My garage count from the latest record of each item. A garage marking a job done adds one too.
+CREATE TABLE IF NOT EXISTS service_records (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  vehicle_id INTEGER NOT NULL REFERENCES vehicles(id) ON DELETE CASCADE,
+  item TEXT NOT NULL,
+  done_on TEXT NOT NULL,
+  mileage_km INTEGER,
+  source TEXT NOT NULL DEFAULT 'owner' CHECK (source IN ('owner','garage')),
+  booking_id INTEGER REFERENCES bookings(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_service_records_vehicle ON service_records (vehicle_id, item, done_on);
+
+-- "Can't find my car or part? Ask us": a customer's question for the Vinzuu team, answered by
+-- an admin (who calls or messages them back) from the admin console.
+CREATE TABLE IF NOT EXISTS help_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL CHECK (kind IN ('car','part','garage','other')),
+  message TEXT NOT NULL,
+  phone TEXT,
+  vehicle_id INTEGER REFERENCES vehicles(id) ON DELETE SET NULL,
+  vin TEXT,
+  part_category TEXT,
+  user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','answered')),
+  admin_note TEXT,
+  answered_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 -- Backs the spec's /admin/fitment-reference/gaps report: what customers searched for that
 -- we could not answer. Empty strings (not NULL) so the UNIQUE key works.
 CREATE TABLE IF NOT EXISTS search_gaps (
@@ -359,6 +391,10 @@ async function prepareDb(db) {
   await ensureColumn(db, 'users', 'blocked_reason', 'TEXT');
   await ensureColumn(db, 'users', 'last_login_at', 'TEXT');
   await ensureColumn(db, 'bookings', 'admin_note', 'TEXT');
+  // The hour the customer picked when booking (the garage confirms it, or offers another), and
+  // the service package it was booked as ("Oil service"), if any.
+  await ensureColumn(db, 'bookings', 'wanted_time', 'TEXT');
+  await ensureColumn(db, 'bookings', 'package_name', 'TEXT');
   await ensureColumn(db, 'part_categories', 'grp', 'TEXT');
   await ensureColumn(db, 'part_categories', 'sort_order', 'INTEGER');
   await migratePlateNotUnique(db);

@@ -21,6 +21,7 @@
     ['overview', 'Overview', renderOverview, 'overview'],
     ['applications', 'Applications', renderApplications, 'inbox'],
     ['reports', 'Reports', renderReports, 'flag'],
+    ['questions', 'Questions', renderQuestions, 'help'],
     ['shops', 'Shops', renderShops, 'store'],
     ['garages', 'Garages', renderGarages, 'wrench'],
     ['customers', 'Customers', renderCustomers, 'users'],
@@ -33,7 +34,7 @@
     ['log', 'Admin log', renderLog, 'log'],
   ];
   const GROUPS = [
-    ['Dashboard', ['overview', 'applications', 'reports']],
+    ['Dashboard', ['overview', 'applications', 'reports', 'questions']],
     ['Businesses and people', ['shops', 'garages', 'customers']],
     ['Catalogue', ['parts', 'fitment', 'gaps', 'cars']],
     ['Activity', ['bookings', 'reviews', 'log']],
@@ -99,6 +100,7 @@
       const s = await call('/api/admin/stats');
       Dash.badge('applications', s.pending_applications);
       Dash.badge('reports', s.open_reports, 'warn');
+      Dash.badge('questions', s.open_help_requests);
       Dash.badge('parts', s.pending_part_requests);
     } catch (err) { /* the counts are a convenience only */ }
   }
@@ -147,6 +149,7 @@
     const todo = [
       s.pending_applications ? [`${s.pending_applications} ${s.pending_applications === 1 ? 'business is' : 'businesses are'} waiting for approval.`, 'Check applications', 'applications'] : null,
       s.open_reports ? [`${s.open_reports} customer ${s.open_reports === 1 ? 'report is' : 'reports are'} open.`, 'Look into reports', 'reports'] : null,
+      s.open_help_requests ? [`${s.open_help_requests} customer ${s.open_help_requests === 1 ? 'question is' : 'questions are'} waiting for an answer.`, 'Answer questions', 'questions'] : null,
       s.pending_part_requests ? [`${s.pending_part_requests} part ${s.pending_part_requests === 1 ? 'request is' : 'requests are'} waiting.`, 'Check part requests', 'parts'] : null,
     ].filter(Boolean);
     const hour = new Date().getHours();
@@ -432,6 +435,43 @@
           suspendable[1] && !suspendable[3] ? h('button', { class: 'btn btn-danger btn-small', type: 'button', text: `Suspend ${suspendable[0] === 'shops' ? 'the shop' : 'the garage'}`,
             onclick: () => suspendBusiness(suspendable[0], { id: suspendable[1], name: suspendable[2] }, () => showTab('reports')) }) : null,
           status) : null));
+  }
+
+  // ---------------------------------------------------------------- questions ("can't find it? ask us")
+
+  async function renderQuestions() {
+    const { help_requests: rows } = await call('/api/admin/help-requests');
+    let filter = rows.some((q) => q.status === 'open') ? 'open' : 'all';
+    const count = (st) => rows.filter((q) => q.status === st).length;
+    const mount = h('div', {});
+    const KIND = { car: 'Can\'t find their car', part: 'Can\'t find a part', garage: 'Needs a garage', other: 'Question' };
+    const draw = () => {
+      const list = rows.filter((q) => filter === 'all' || q.status === filter);
+      mount.replaceChildren(list.length ? h('div', { class: 'app-list' }, ...list.map((q) => h('article', { class: `app-card report-card${q.status === 'answered' ? ' is-closed' : ''}` },
+        h('div', { class: 'app-body' },
+          h('div', { class: 'app-top' }, q.status === 'open' ? pill('Open', 'pill-warn') : pill('Answered', 'pill-done'),
+            h('span', { class: 'small muted', text: `Asked ${when(q.created_at)}` })),
+          h('h3', { text: KIND[q.kind] || 'Question' }),
+          h('dl', { class: 'detail-list' },
+            h('dt', { text: 'Question' }), h('dd', { text: q.message }),
+            q.make ? h('dt', { text: 'Car' }) : null, q.make ? h('dd', { text: [`${q.year} ${q.make} ${q.model}`, q.generation, q.engine].filter(Boolean).join(' · ') }) : null,
+            q.vin ? h('dt', { text: 'VIN typed' }) : null, q.vin ? h('dd', { text: q.vin }) : null,
+            q.part_category ? h('dt', { text: 'Part' }) : null, q.part_category ? h('dd', { text: q.part_category }) : null,
+            h('dt', { text: 'From' }), h('dd', {}, `${q.user_name || 'Visitor'}${q.user_email ? ` (${q.user_email})` : ''} `,
+              q.phone ? h('a', { href: whatsappLink(q.phone, 'Hello, this is the Vinzuu team about the question you asked.'), target: '_blank', rel: 'noopener', text: q.phone }) : null),
+            q.admin_note ? h('dt', { text: 'Our answer' }) : null, q.admin_note ? h('dd', { text: `${q.admin_note} (${when(q.answered_at)})` }) : null),
+          q.status === 'open' ? h('div', { class: 'btn-row' },
+            h('button', { class: 'btn btn-primary btn-small', type: 'button', text: 'Mark answered', onclick: () => askReason('Mark this question answered',
+              'For example: called them, the part number is 58101-D3A00; added it to the catalogue.',
+              async (note) => { await call(`/api/admin/help-requests/${q.id}/answer`, { method: 'POST', body: { admin_note: note } }); showTab('questions'); },
+              { action: 'Mark answered', label: 'What did you tell them?', danger: false }) })) : null)))) : h('p', { class: 'empty muted', text: 'Nothing here yet.' }));
+    };
+    draw();
+    return h('div', {},
+      h('h2', { text: 'Questions from customers' }),
+      h('p', { class: 'muted', text: 'People who could not find their car, a part or a garage asked here. Call or message them back, then mark the question answered with what you told them. A missing part is often worth adding under Part numbers.' }),
+      segFilter([['open', `Open (${count('open')})`], ['answered', `Answered (${count('answered')})`], ['all', 'All']], filter, (k) => { filter = k; draw(); }),
+      mount);
   }
 
   // ---------------------------------------------------------------- parts (only admins post them)

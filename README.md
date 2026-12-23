@@ -139,6 +139,29 @@ read and $0.50 per million written, roughly 750,000 words each, so a typical que
 picks another model. Each visitor may send 12 questions a minute, and only the last 16 messages of a
 chat are sent, so one long chat can't run up the bill.
 
+## Looking after the car
+
+Once a car is open in **My garage**, three more sections help its owner look after it (the rules live in
+`lib/garagecare.js`):
+
+- **Service schedule with reminders.** Each item (engine oil, filters, brake pads, battery, wipers) shows
+  how often it is due and a status: *Good*, *Due soon* or *Change now*. The owner taps **I changed it** to
+  note the date (and the mileage then), and the reminder counts from that day. A garage marking a Vinzuu
+  job done adds the record for them. **Service history** lists every record. Like the mileage, only the
+  car's owner sees its record.
+- **Service packages.** One price for a whole job, such as an oil service (engine oil + oil filter + fitting)
+  or front brake pads: the cheapest in-stock part that fits this car, plus each garage's own fitting price.
+  Grouped by how often the job comes round. Booking a package makes one booking per part, so each shop
+  keeps its own part, and the garage sees them together under the package's name.
+- **Booking on one screen.** Choosing a garage shows a strip of the next 14 days and the free hours that
+  day, taken from the garage's opening hours (Monday to Saturday, 8:00 to 17:00 when it has not written
+  them). An hour already promised to another job can't be picked twice. The garage sees the hour asked
+  for and confirms it, or offers another.
+
+**Can't find it? Ask us.** The VIN box, the car check, the details form, the parts list and an empty search
+each have an **Ask us** button. The question (with the VIN, car or part it is about) goes to the admin
+console's **Questions** tab, where the team calls or messages the customer back and marks it answered.
+
 ## Try it with the demo data
 
 The first start loads **invented** demo data: fake shops, fake prices, and part numbers that all start with
@@ -159,6 +182,8 @@ The first start loads **invented** demo data: fake shops, fake prices, and part 
 | `/admin.html`, `admin@vinzuu.rw` / `Admin-vinzuu1`, **Cars** tab | Add, correct, or delete a car directly |
 | `/admin.html`, **Reports** tab | A demo customer's report about a shop's price, to look into and close |
 | Sign in as `customer@vinzuu.rw`, password `Vinzuu-demo1`, then try the demo car | A customer with past bookings, to rate or report |
+| Demo car, **Service packages**, **Book** | Pick a garage, a day and a free hour, then see the request under My bookings and the garage's Jobs |
+| Demo car, **Service schedule**, **I changed it** | The reminder for that item starts counting from the date you give |
 
 The demo plates use the `RXA` series, which Rwanda has not issued, so they cannot belong to a real car. The
 demo VINs are invented too. A demo database created before the demo cars had VINs gets them filled in on the
@@ -260,8 +285,9 @@ lib/oe/*.csv         real part numbers with their sources
 lib/fitmentcsv.js    reads part-number spreadsheets (CSV)
 lib/algorithms.js    pure functions: plate, VIN, WMI, distance, badges
 lib/matching.js      database algorithms: part lookup, shop listings, catalog
+lib/garagecare.js    service schedule, service packages, garage opening hours and free booking times
 lib/auth.js          passwords, session cookies, Google sign-in verification
 public/              the web pages (welcome, customer, shop, admin), scripts, styles, fonts
-test/api.test.js     the test suite
+test/*.test.js       the test suite
 scripts/reset-db.js  deletes the local database
 ```
