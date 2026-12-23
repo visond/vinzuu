@@ -20,6 +20,7 @@ const { csvToFitment } = require('./lib/fitmentcsv');
 const { constraintKind } = require('./lib/dbclient');
 const vindecode = require('./lib/vindecode');
 const carphotos = require('./lib/carphotos');
+const care = require('./lib/garagecare');
 
 const APP_NAME = 'Vinzuu';
 
@@ -502,6 +503,7 @@ function createApp(db, config = {}) {
     res.json({
       app_name: APP_NAME, demo, demo_vin: demo ? DEMO_VIN : null, kigali_center: alg.KIGALI_CENTER,
       origins: ORIGINS, import_sources: IMPORT_SOURCES, default_radius_km: 15, report_reasons: REPORT_REASONS,
+      service_items: care.SERVICE_ITEMS,
     });
   });
 
@@ -729,8 +731,9 @@ function createApp(db, config = {}) {
   // shops stock it, so the garage page can list only the parts that fit this car.
   //   fit: 'exact' (part number matches this exact build), 'relaxed' (matches all but the engine),
   //        'universal' (standard sizes, no part number), or 'none'.
-  app.get('/api/parts/for-vehicle', async (req, res) => {
-    const vehicle = await needVehicleById(req.query.vehicle_id);
+  /** Every in-stock listing that fits this car, by part category (cheapest first). Parts with a
+   *  part number count only when the number matches this car; standard-size parts always count. */
+  async function fittingListings(vehicle, { origin } = {}) {
     const [cats, fits] = await Promise.all([
       db.prepare('SELECT name, type FROM part_categories ORDER BY sort_order, id').all(),
       fitsForVehicle(db, vehicle),
@@ -739,8 +742,9 @@ function createApp(db, config = {}) {
     const found = (c) => fits.get(c.name) || { match_type: 'none', results: [] };
     const oes = [...new Set(cats.filter((c) => c.type !== 'universal').flatMap((c) => found(c).results.map((r) => r.oe_number)))];
     const universal = cats.filter((c) => c.type === 'universal').map((c) => c.name);
-    const listings = await resolveListings(db, { oeNumbers: oes, universalCategories: universal, vehicle, fits, radiusKm: null });
-    const categories = cats.map((c) => {
+    const listings = await resolveListings(db, { oeNumbers: oes, universalCategories: universal, vehicle, fits, radiusKm: null, origin });
+    const byCategory = new Map();
+    for (const c of cats) {
       let fit = 'none';
       let mine = [];
       if (c.type === 'universal') {
@@ -753,10 +757,23 @@ function createApp(db, config = {}) {
         // (wrongly) saved under another part.
         mine = listings.filter((l) => l.oe_number && set.has(l.oe_number) && l.part_category === c.name);
       }
-      const cheapest = mine.reduce((a, l) => (!a || l.price_rwf < a.price_rwf ? l : a), null);
+      byCategory.set(c.name, { name: c.name, type: c.type, fit, listings: [...mine].sort((a, b) => a.price_rwf - b.price_rwf) });
+    }
+    return byCategory;
+  }
+
+  // Every part category for one car, saying whether we have something that fits it and how many
+  // shops stock it, so the garage page can list only the parts that fit this car.
+  //   fit: 'exact' (part number matches this exact build), 'relaxed' (matches all but the engine),
+  //        'universal' (standard sizes, no part number), or 'none'.
+  app.get('/api/parts/for-vehicle', async (req, res) => {
+    const vehicle = await needVehicleById(req.query.vehicle_id);
+    const byCategory = await fittingListings(vehicle);
+    const categories = [...byCategory.values()].map((c) => {
+      const cheapest = c.listings[0] || null;
       return {
-        name: c.name, type: c.type, fit,
-        shops: new Set(mine.map((l) => l.shop_id)).size,
+        name: c.name, type: c.type, fit: c.fit,
+        shops: new Set(c.listings.map((l) => l.shop_id)).size,
         from_price_rwf: cheapest ? cheapest.price_rwf : null,
         photo: cheapest ? listingPhotoLink(cheapest) : null,
       };
@@ -843,8 +860,9 @@ function createApp(db, config = {}) {
       throw new HttpError(409, 'This shop is not taking bookings on Vinzuu right now. Choose another shop.');
     }
     if (garage && garage.suspended) throw new HttpError(409, 'This garage is not taking bookings on Vinzuu right now. Choose another garage.');
-    const info = await db.prepare(`INSERT INTO bookings (customer_phone, vehicle_id, shop_listing_id, garage_id, note, user_id)
-      VALUES (?,?,?,?,?,?)`).run(customerPhone, vehicle.id, listingId, garageId, note, req.userId ?? null);
+    const wantedTime = garage ? await checkWantedTime(garage, b.wanted_time) : null;
+    const info = await db.prepare(`INSERT INTO bookings (customer_phone, vehicle_id, shop_listing_id, garage_id, note, user_id, wanted_time)
+      VALUES (?,?,?,?,?,?,?)`).run(customerPhone, vehicle.id, listingId, garageId, note, req.userId ?? null, wantedTime);
 
     const car = `${vehicle.year} ${vehicle.make} ${vehicle.model}${vehicle.plate_number ? `, plate ${vehicle.plate_number}`
       : vehicle.vin ? `, VIN ending ${vehicle.vin.slice(-6)}` : ''}`;
@@ -853,12 +871,195 @@ function createApp(db, config = {}) {
       shop: listing ? alg.whatsappLink(listing.shop_wa || listing.shop_phone,
         `Hello, I saw ${partText} for ${listing.price_rwf.toLocaleString('en-US')} RWF on ${APP_NAME}. Is it still in stock? My car: ${car}.`) : null,
       garage: garage ? alg.whatsappLink(garage.whatsapp_number || garage.phone,
-        `Hello, I found your garage on ${APP_NAME}. ${partText ? `I need ${partText} installed` : 'I would like a repair'} on my ${car}.${note ? ` ${note}` : ''} My number: ${customerPhone}`) : null,
+        `Hello, I found your garage on ${APP_NAME}. ${partText ? `I need ${partText} installed` : 'I would like a repair'} on my ${car}.${wantedTime ? ` I asked for ${slotText(wantedTime)}.` : ''}${note ? ` ${note}` : ''} My number: ${customerPhone}`) : null,
     };
     res.status(201).json({
       booking: { id: Number(info.lastInsertRowid), status: 'requested' }, whatsapp,
     });
   });
+
+  // =====================  LOOKING AFTER THE CAR  =====================
+  // Booking times, service packages, the owner's service record, and "can't find it? ask us".
+
+  const slotText = (when) => {
+    const d = new Date(`${String(when).slice(0, 10)}T12:00:00Z`);
+    return `${d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' })}, ${String(when).slice(11, 16)}`;
+  };
+
+  /** The garage's bookable hours for the next two weeks. An hour is taken by a job the garage
+   *  accepted for that hour, or by a request still waiting that asked for it. */
+  async function garageSlots(garage, days = 14) {
+    const hours = care.parseOpeningHours(garage.opening_hours);
+    const rows = await db.prepare(`SELECT CASE WHEN garage_status = 'accepted' THEN garage_time ELSE wanted_time END AS t
+      FROM bookings WHERE garage_id = ? AND (
+        (garage_status = 'accepted' AND garage_time IS NOT NULL) OR (garage_status = 'requested' AND wanted_time IS NOT NULL))
+        AND status <> 'cancelled'`).all(garage.id);
+    return { hours, days: care.slotDays(hours, { days, taken: rows.map((r) => r.t) }) };
+  }
+
+  /** A customer's chosen hour, checked against the garage's free hours. Optional: no hour means
+   *  "the garage proposes one", as before. */
+  async function checkWantedTime(garage, value) {
+    if (value == null || String(value).trim() === '') return null;
+    const when = String(value).trim().replace('T', ' ').slice(0, 16);
+    if (!/^\d{4}-\d{2}-\d{2} \d{2}:00$/.test(when)) throw new HttpError(400, 'Choose a time from the list.');
+    const { days } = await garageSlots(garage);
+    if (!care.isFreeSlot(days, when)) throw new HttpError(409, 'That time was just taken or is no longer available. Choose another time.');
+    return when;
+  }
+
+  app.get('/api/garages/:id/slots', asyncRoute(async (req, res) => {
+    const garage = await db.prepare('SELECT * FROM garages WHERE id = ? AND suspended = 0').get(Number(req.params.id));
+    if (!garage) throw new HttpError(404, 'This garage is not taking bookings right now.');
+    const { hours, days } = await garageSlots(garage);
+    res.json({ garage_id: garage.id, hours_assumed: hours.assumed, opening_hours: garage.opening_hours || null, days });
+  }));
+
+  // Service packages for one car: each job's parts (cheapest shop with a part that fits) plus
+  // the garages that fit it, with their fitting price, as one total per garage.
+  app.get('/api/packages', asyncRoute(async (req, res) => {
+    const vehicle = await needVehicleById(req.query.vehicle_id);
+    const { origin } = parseOrigin(req.query);
+    const [byCategory, garages, services] = await Promise.all([
+      fittingListings(vehicle, { origin }),
+      db.prepare('SELECT * FROM garages WHERE suspended = 0').all(),
+      db.prepare('SELECT garage_id, name, part_category, price_rwf, duration_minutes FROM garage_services WHERE part_category IS NOT NULL').all(),
+    ]);
+    const garageInfo = await Promise.all(garages.map(async (g) => ({
+      id: g.id, name: g.name, address: g.address_text,
+      distance_km: Math.round(alg.haversineKm(origin, { lat: g.latitude, lon: g.longitude }) * 10) / 10,
+      rating: await ratingFor('garage', g.id),
+    })));
+    const packages = care.PACKAGES.map((p) => {
+      const parts = p.parts.map((cat) => {
+        const c = byCategory.get(cat);
+        const l = c && c.listings[0];
+        return l ? {
+          part_category: cat, listing_id: l.listing_id, price_rwf: l.price_rwf, shop_id: l.shop_id, shop_name: l.shop_name,
+          oe_number: l.oe_number, universal_spec: l.universal_spec, condition: l.condition, fit: c.fit, other_shops: Math.max(0, new Set(c.listings.map((x) => x.shop_id)).size - 1),
+        } : { part_category: cat, listing_id: null, fit: c ? c.fit : 'none' };
+      });
+      const missing = parts.filter((x) => !x.listing_id).map((x) => x.part_category);
+      const partsTotal = parts.reduce((n, x) => n + (x.price_rwf || 0), 0);
+      const fitters = garageInfo.map((g) => {
+        const svc = services.find((x) => x.garage_id === g.id && x.part_category === p.labour_for);
+        return svc ? { ...g, labour_rwf: svc.price_rwf, labour_name: svc.name, minutes: svc.duration_minutes, total_rwf: partsTotal + svc.price_rwf } : null;
+      }).filter(Boolean).sort((a, b) => a.total_rwf - b.total_rwf || a.distance_km - b.distance_km);
+      return {
+        key: p.key, name: p.name, about: p.about, when: p.when, items: p.items, parts,
+        available: !missing.length && fitters.length > 0,
+        missing_parts: missing,
+        parts_total_rwf: missing.length ? null : partsTotal,
+        from_total_rwf: !missing.length && fitters.length ? fitters[0].total_rwf : null,
+        garages: fitters,
+      };
+    });
+    res.json({ vehicle_id: vehicle.id, groups: care.PACKAGE_GROUPS, packages });
+  }));
+
+  // Book a service package: the part(s) shown with it, fitted at one garage, at the hour picked.
+  // One booking per part, so each shop sees its own part to keep; the garage sees them together.
+  app.post('/api/packages/book', limitWrites, asyncRoute(async (req, res) => {
+    const b = req.body || {};
+    const vehicle = await needVehicleById(b.vehicle_id);
+    const pkg = care.PACKAGES.find((p) => p.key === b.package_key);
+    if (!pkg) throw new HttpError(400, 'Choose a service package.');
+    const customerPhone = phone(b.customer_phone, 'customer_phone');
+    const garage = await db.prepare('SELECT * FROM garages WHERE id = ?').get(integer(b.garage_id, { field: 'garage_id', min: 1 }));
+    if (!garage || garage.suspended) throw new HttpError(409, 'This garage is not taking bookings on Vinzuu right now. Choose another garage.');
+    if (!(await db.prepare('SELECT 1 FROM garage_services WHERE garage_id = ? AND part_category = ?').get(garage.id, pkg.labour_for))) {
+      throw new HttpError(409, `${garage.name} does not do this job. Choose another garage.`);
+    }
+    const ids = Array.isArray(b.listing_ids) ? b.listing_ids.map((x) => integer(x, { field: 'listing_ids', min: 1 })) : [];
+    const listings = [];
+    for (const cat of pkg.parts) {
+      const l = ids.length ? await db.prepare(`SELECT l.*, s.suspended AS shop_suspended FROM shop_listings l JOIN shops s ON s.id = l.shop_id
+        WHERE l.id IN (${ids.map(() => '?').join(',')}) AND l.part_category = ?`).get(...ids, cat) : null;
+      if (!l || l.hidden || l.shop_suspended || l.stock_quantity < 1) throw new HttpError(409, `The ${cat.toLowerCase()} in this package just sold out. Refresh the page to see the new price.`);
+      listings.push(l);
+    }
+    const wantedTime = await checkWantedTime(garage, b.wanted_time);
+    const note = text(b.note, { field: 'note', max: 300 });
+    const together = `${pkg.name}: ${pkg.parts.join(' + ')}`;
+    const bookingIds = [];
+    await tx(db, async () => {
+      for (const l of listings) {
+        const info = await db.prepare(`INSERT INTO bookings (customer_phone, vehicle_id, shop_listing_id, garage_id, note, user_id, wanted_time, package_name)
+          VALUES (?,?,?,?,?,?,?,?)`).run(customerPhone, vehicle.id, l.id, garage.id, note, req.userId ?? null, wantedTime, pkg.name);
+        bookingIds.push(Number(info.lastInsertRowid));
+      }
+    });
+    const car = `${vehicle.year} ${vehicle.make} ${vehicle.model}${vehicle.vin ? `, VIN ending ${vehicle.vin.slice(-6)}` : ''}`;
+    res.status(201).json({
+      bookings: bookingIds.map((id) => ({ id, status: 'requested' })),
+      whatsapp: {
+        garage: alg.whatsappLink(garage.whatsapp_number || garage.phone,
+          `Hello, I booked the ${together} on ${APP_NAME} for my ${car}.${wantedTime ? ` I asked for ${slotText(wantedTime)}.` : ''}${note ? ` ${note}` : ''} My number: ${customerPhone}`),
+      },
+    });
+  }));
+
+  // ----- the owner's service record -----
+
+  /** Only the car's owner (or anyone while it has no owner, as with its mileage) keeps its record. */
+  async function needRecordAccess(req) {
+    const v = await needVehicleById(req.params.id);
+    if (v.user_id && v.user_id !== req.userId && !(await isAdmin(req))) throw new HttpError(403, 'Only the owner of this car can see and change its service record.');
+    return v;
+  }
+  const recordRows = async (vehicleId) => await db.prepare(
+    'SELECT id, item, done_on, mileage_km, source, booking_id, created_at FROM service_records WHERE vehicle_id = ? ORDER BY done_on DESC, id DESC').all(vehicleId);
+
+  app.get('/api/vehicles/id/:id/service-records', asyncRoute(async (req, res) => {
+    const v = await needRecordAccess(req);
+    res.json({ records: await recordRows(v.id) });
+  }));
+  app.post('/api/vehicles/id/:id/service-records', limitWrites, asyncRoute(async (req, res) => {
+    const v = await needRecordAccess(req);
+    const b = req.body || {};
+    const items = (Array.isArray(b.items) ? b.items : [b.item]).map(String);
+    if (!items.length || items.some((i) => !care.ITEM_KEYS.has(i))) throw new HttpError(400, 'Choose what was changed.');
+    const doneOn = text(b.done_on, { field: 'Date', max: 10, required: true });
+    const today = care.kigaliNow().date;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(doneOn) || Number.isNaN(Date.parse(doneOn))) throw new HttpError(400, 'Choose the date it was changed.');
+    if (doneOn > today) throw new HttpError(400, 'The date can\'t be in the future.');
+    if (doneOn < '1980-01-01') throw new HttpError(400, 'Check the date.');
+    const km = b.mileage_km != null && String(b.mileage_km).trim() !== '' ? integer(b.mileage_km, { field: 'Mileage', min: 0, max: 2_000_000 }) : null;
+    await tx(db, async () => {
+      for (const item of [...new Set(items)]) {
+        await db.prepare('INSERT INTO service_records (vehicle_id, item, done_on, mileage_km) VALUES (?,?,?,?)').run(v.id, item, doneOn, km);
+      }
+      // A reading higher than the one saved is the car's mileage now.
+      if (km != null && (v.mileage_km == null || km > v.mileage_km)) {
+        await db.prepare('UPDATE vehicles SET mileage_km = ?, mileage_at = ? WHERE id = ?').run(km, today, v.id);
+      }
+    });
+    res.status(201).json({ records: await recordRows(v.id), vehicle: publicVehicle(await getVehicleById(v.id), req) });
+  }));
+  app.delete('/api/vehicles/id/:id/service-records/:rid', limitWrites, asyncRoute(async (req, res) => {
+    const v = await needRecordAccess(req);
+    const info = await db.prepare('DELETE FROM service_records WHERE id = ? AND vehicle_id = ?').run(Number(req.params.rid), v.id);
+    if (!info.changes) throw new HttpError(404, 'That record is already gone.');
+    res.json({ records: await recordRows(v.id) });
+  }));
+
+  // ----- "Can't find my car or part? Ask us" -----
+
+  const HELP_KINDS = ['car', 'part', 'garage', 'other'];
+  app.post('/api/help-requests', limitWrites, asyncRoute(async (req, res) => {
+    const b = req.body || {};
+    const kind = HELP_KINDS.includes(b.kind) ? b.kind : 'other';
+    const message = text(b.message, { field: 'Your question', max: 500, required: true });
+    const user = req.userId ? await getUserById(req.userId) : null;
+    const contact = b.phone != null && String(b.phone).trim() !== '' ? phone(b.phone, 'Phone number') : (user && user.phone) || null;
+    if (!contact && !user) throw new HttpError(400, 'Add your phone number so we can answer you.');
+    const vehicle = b.vehicle_id ? await getVehicleById(integer(b.vehicle_id, { field: 'vehicle_id', min: 1, required: false })) : null;
+    const vin = b.vin ? text(String(b.vin).toUpperCase().replace(/\s/g, ''), { field: 'VIN', max: 20 }) : null;
+    const category = b.part_category ? (await getCategory(String(b.part_category)))?.name ?? null : null;
+    const info = await db.prepare(`INSERT INTO help_requests (kind, message, phone, vehicle_id, vin, part_category, user_id)
+      VALUES (?,?,?,?,?,?,?)`).run(kind, message, contact, vehicle ? vehicle.id : null, vin, category, user ? user.id : null);
+    res.status(201).json({ help_request: { id: Number(info.lastInsertRowid), status: 'open' } });
+  }));
 
   app.get('/img/placeholder.svg', (req, res) => {
     res.type('image/svg+xml').set('Cache-Control', 'public, max-age=86400').send(placeholderSvg(req.query.text));
@@ -1095,7 +1296,7 @@ function createApp(db, config = {}) {
   // Bookings, seen from either side: the car, the part, the shop and the garage, each side's progress.
   const bookingSelect = `
     SELECT b.id, b.created_at, b.customer_phone, b.note, b.status, b.admin_note, b.user_id,
-           b.shop_status, b.garage_status, b.garage_time, b.garage_note,
+           b.shop_status, b.garage_status, b.garage_time, b.garage_note, b.wanted_time, b.package_name,
            v.plate_number, v.make, v.model, v.year, v.generation, v.engine, v.vin,
            l.id AS listing_id, l.part_category, l.oe_number, l.universal_spec, l.price_rwf, l.photo_url,
            s.id AS shop_id, s.name AS shop_name, s.phone AS shop_phone, s.whatsapp_number AS shop_whatsapp, s.address_text AS shop_address,
@@ -1144,6 +1345,20 @@ function createApp(db, config = {}) {
     res.json({ jobs: rows.map(bookingOut) });
   });
 
+  /** A garage finishing a job writes it into the car's service record, so the owner's reminders
+   *  count from it. Only parts the schedule tracks; the date is the job's (or today). */
+  async function recordFinishedJob(job) {
+    const listing = job.shop_listing_id ? await db.prepare('SELECT part_category FROM shop_listings WHERE id = ?').get(job.shop_listing_id) : null;
+    const items = listing ? care.SERVICE_ITEMS.filter((i) => i.category === listing.part_category) : [];
+    const doneOn = /^\d{4}-\d{2}-\d{2}/.test(job.garage_time || '') && job.garage_time.slice(0, 10) <= care.kigaliNow().date
+      ? job.garage_time.slice(0, 10) : care.kigaliNow().date;
+    for (const item of items) {
+      if (await db.prepare('SELECT 1 FROM service_records WHERE booking_id = ? AND item = ?').get(job.id, item.key)) continue;
+      await db.prepare("INSERT INTO service_records (vehicle_id, item, done_on, source, booking_id) VALUES (?,?,?,'garage',?)")
+        .run(job.vehicle_id, item.key, doneOn, job.id);
+    }
+  }
+
   // accept (with a date and time), decline (with a reason), or done.
   app.put('/api/garage/jobs/:id', limitWrites, requireGarage, async (req, res) => {
     const job = await db.prepare('SELECT * FROM bookings WHERE id = ? AND garage_id = ?').get(Number(req.params.id), req.garage.id);
@@ -1160,6 +1375,7 @@ function createApp(db, config = {}) {
     } else {
       if (job.garage_status !== 'accepted') throw new HttpError(409, 'Accept the job before marking it done.');
       await db.prepare("UPDATE bookings SET garage_status = 'done' WHERE id = ?").run(job.id);
+      await recordFinishedJob(job);
     }
     res.json({ job: bookingOut(await db.prepare(`${bookingSelect} WHERE b.id = ?`).get(job.id)) });
   });
@@ -1301,6 +1517,7 @@ function createApp(db, config = {}) {
       pending_part_requests: await count("SELECT COUNT(*) AS n FROM listing_requests WHERE status = 'pending'"),
       reviews: await count('SELECT COUNT(*) AS n FROM reviews'),
       open_reports: await count("SELECT COUNT(*) AS n FROM reports WHERE status = 'open'"),
+      open_help_requests: await count("SELECT COUNT(*) AS n FROM help_requests WHERE status = 'open'"),
       suspended: (await count('SELECT COUNT(*) AS n FROM shops WHERE suspended = 1')) + (await count('SELECT COUNT(*) AS n FROM garages WHERE suspended = 1')),
       customers: await count("SELECT COUNT(*) AS n FROM users WHERE role = 'customer'"),
       bookings: await count('SELECT COUNT(*) AS n FROM bookings'),
@@ -1713,6 +1930,25 @@ function createApp(db, config = {}) {
     const note = text((req.body || {}).admin_note, { field: 'What you did', max: 300, required: true });
     await db.prepare("UPDATE reports SET status = 'closed', admin_note = ?, closed_at = datetime('now') WHERE id = ?").run(note, r.id);
     await logAdmin(req, 'Closed a report', 'report', r.id, `${REPORT_REASONS[r.reason] || r.reason}: ${note}`);
+    res.json({ ok: true });
+  });
+
+  // ----- "can't find it? ask us" questions from customers -----
+
+  admin.get('/help-requests', async (req, res) => {
+    const rows = await db.prepare(`SELECT q.*, u.name AS user_name, u.email AS user_email,
+        v.year, v.make, v.model, v.generation, v.engine
+      FROM help_requests q LEFT JOIN users u ON u.id = q.user_id LEFT JOIN vehicles v ON v.id = q.vehicle_id
+      ORDER BY q.status = 'open' DESC, q.id DESC LIMIT 300`).all();
+    res.json({ help_requests: rows });
+  });
+  admin.post('/help-requests/:id/answer', async (req, res) => {
+    const q = await db.prepare('SELECT * FROM help_requests WHERE id = ?').get(Number(req.params.id));
+    if (!q) throw new HttpError(404, 'Question not found.');
+    if (q.status === 'answered') throw new HttpError(409, 'This question is already answered.');
+    const note = text((req.body || {}).admin_note, { field: 'What you told them', max: 300, required: true });
+    await db.prepare("UPDATE help_requests SET status = 'answered', admin_note = ?, answered_at = datetime('now') WHERE id = ?").run(note, q.id);
+    await logAdmin(req, 'Answered a customer question', 'help_request', q.id, note);
     res.json({ ok: true });
   });
 

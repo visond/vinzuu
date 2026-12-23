@@ -1,7 +1,7 @@
 'use strict';
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const { openDb, prepareDb, seedDemo } = require('../db');
+const { openDb, prepareDb, seedDemo, DEMO_VIN: DEMO_VIN_FOR_TESTS } = require('../db');
 const { createApp } = require('../server');
 const vindecode = require('../lib/vindecode');
 const carphotos = require('../lib/carphotos');
@@ -1652,4 +1652,97 @@ test('one part number is one part: a part shows only under the part it was poste
   assert.equal((await get(`/api/parts/listings?${q}&part_category=Side%20Mirror`)).json.count, 1);
   assert.equal((await get(`/api/parts/listings?${q}&part_category=Oil%20Filter`)).json.count, 0);
   assert.equal((await get('/api/listings/999999/photo')).status, 404);
+});
+
+// ---------------------------------------------------------------- looking after the car
+
+test('service packages: parts that fit plus a garage fitting price, as one total', async () => {
+  const v = (await get(`/api/vehicles/by-vin/${DEMO_VIN_FOR_TESTS}`)).json.vehicle;
+  const { status, json } = await get(`/api/packages?vehicle_id=${v.id}`);
+  assert.equal(status, 200);
+  assert.deepEqual(json.groups.map((g) => g.key), ['yearly', 'two_years', 'three_years']);
+  const brakes = json.packages.find((p) => p.key === 'front_brakes');
+  assert.equal(brakes.available, true);
+  const g = brakes.garages[0];
+  assert.equal(g.total_rwf, brakes.parts_total_rwf + g.labour_rwf);
+  assert.equal(brakes.from_total_rwf, g.total_rwf);
+  // the part offered is one that fits this car
+  const fits = (await get(`/api/parts/search?vehicle_id=${v.id}&part_category=Front%20Brake%20Pad`)).json.oe_numbers.map((o) => o.oe_number);
+  assert.ok(fits.includes(brakes.parts[0].oe_number));
+  const oil = json.packages.find((p) => p.key === 'oil_service');
+  assert.deepEqual(oil.parts.map((x) => x.part_category), ['Engine Oil', 'Oil Filter']);
+});
+
+test('booking a package at a free hour: one booking per part, and the hour is then taken', async () => {
+  const v = (await get(`/api/vehicles/by-vin/${DEMO_VIN_FOR_TESTS}`)).json.vehicle;
+  const oil = (await get(`/api/packages?vehicle_id=${v.id}`)).json.packages.find((p) => p.key === 'oil_service');
+  assert.equal(oil.available, true);
+  const garage = oil.garages[0];
+  const slots = (await get(`/api/garages/${garage.id}/slots`)).json;
+  assert.equal(slots.days.length, 14);
+  const day = slots.days.find((d) => d.slots.some((s) => s.free));
+  const hour = day.slots.find((s) => s.free).time;
+  const when = `${day.date} ${hour}`;
+  const body = { vehicle_id: v.id, package_key: 'oil_service', garage_id: garage.id, customer_phone: '+250788555001',
+    listing_ids: oil.parts.map((p) => p.listing_id), wanted_time: when };
+  const made = await post('/api/packages/book', body);
+  assert.equal(made.status, 201, JSON.stringify(made.json));
+  assert.equal(made.json.bookings.length, 2);
+  assert.match(decodeURIComponent(made.json.whatsapp.garage), /Oil service/);
+  const after = (await get(`/api/garages/${garage.id}/slots`)).json.days.find((d) => d.date === day.date);
+  assert.equal(after.slots.find((s) => s.time === hour).free, false);
+  // the same hour again is refused, and a made-up time too
+  assert.equal((await post('/api/packages/book', body)).status, 409);
+  assert.equal((await post('/api/packages/book', { ...body, wanted_time: `${day.date} 03:00` })).status, 409);
+  assert.equal((await post('/api/packages/book', { ...body, wanted_time: 'soon' })).status, 400);
+  // a single part booking can pick an hour too
+  const one = await post('/api/bookings', { vehicle_id: v.id, customer_phone: '+250788555002', shop_listing_id: oil.parts[1].listing_id,
+    garage_id: garage.id, wanted_time: `${day.date} ${after.slots.find((s) => s.free).time}` });
+  assert.equal(one.status, 201, JSON.stringify(one.json));
+});
+
+test('service records: the owner keeps them, a finished garage job adds one, strangers cannot see them', async () => {
+  const owner = makeClient();
+  await owner.post('/api/auth/signup', { name: 'Care Owner', email: 'care-owner@example.com', password: 'Care-owner-1' });
+  const reg = await owner.post('/api/vehicles/register', { vin: 'KMHJ3813DHU700777', make: 'Hyundai', model: 'Tucson', year: 2017,
+    generation: 'TL', engine: '2.0 MPi Petrol', origin_market: 'South Korea', mileage_km: 40000 });
+  assert.equal(reg.status, 201, JSON.stringify(reg.json));
+  const id = reg.json.vehicle.id;
+  const saved = await owner.post(`/api/vehicles/id/${id}/service-records`, { items: ['engine_oil', 'oil_filter'], done_on: '2026-06-01', mileage_km: 45000 });
+  assert.equal(saved.status, 201, JSON.stringify(saved.json));
+  assert.equal(saved.json.records.length, 2);
+  assert.equal(saved.json.vehicle.mileage_km, 45000); // a higher reading updates the car's mileage
+  assert.equal((await owner.post(`/api/vehicles/id/${id}/service-records`, { item: 'engine_oil', done_on: '2999-01-01' })).status, 400);
+  assert.equal((await owner.post(`/api/vehicles/id/${id}/service-records`, { item: 'spark_plugs', done_on: '2026-06-01' })).status, 400);
+  assert.equal((await get(`/api/vehicles/id/${id}/service-records`)).status, 403);
+  const del = await owner.del(`/api/vehicles/id/${id}/service-records/${saved.json.records[0].id}`);
+  assert.equal(del.json.records.length, 1);
+
+  // a garage marks a brake-pad job on this car done: it appears in the record
+  const listing = (await get(`/api/packages?vehicle_id=${id}`)).json.packages.find((p) => p.key === 'front_brakes').parts[0];
+  const booked = await owner.post('/api/bookings', { vehicle_id: id, customer_phone: '+250788555003', shop_listing_id: listing.listing_id, garage_id: 1 });
+  assert.equal(booked.status, 201);
+  const garage = makeClient();
+  await garage.post('/api/auth/login', { email: 'garage1@vinzuu.rw', password: 'Vinzuu-demo1' });
+  const jobId = booked.json.booking.id;
+  assert.equal((await garage.put(`/api/garage/jobs/${jobId}`, { action: 'accept', time: '2026-12-01 10:00' })).status, 200);
+  assert.equal((await garage.put(`/api/garage/jobs/${jobId}`, { action: 'done' })).status, 200);
+  const recs = (await owner.get(`/api/vehicles/id/${id}/service-records`)).json.records;
+  const fromGarage = recs.find((r) => r.source === 'garage');
+  assert.equal(fromGarage.item, 'front_brake_pads');
+  assert.equal(fromGarage.done_on, '2026-12-01');
+});
+
+test('"can\'t find it? ask us": a question reaches the admin, who answers it', async () => {
+  assert.equal((await post('/api/help-requests', { kind: 'car', message: 'My car is not found' })).status, 400); // no way to answer
+  const made = await post('/api/help-requests', { kind: 'car', message: 'My VIN is not recognised', phone: '+250 788 555 004', vin: 'xyz 123' });
+  assert.equal(made.status, 201);
+  assert.equal((await get('/api/admin/stats', ADMIN)).json.open_help_requests >= 1, true);
+  const list = (await get('/api/admin/help-requests', ADMIN)).json.help_requests;
+  const q = list.find((x) => x.id === made.json.help_request.id);
+  assert.equal(q.vin, 'XYZ123');
+  assert.equal(q.phone, '+250788555004');
+  assert.equal((await post(`/api/admin/help-requests/${q.id}/answer`, {}, ADMIN)).status, 400);
+  assert.equal((await post(`/api/admin/help-requests/${q.id}/answer`, { admin_note: 'Called back, typo in VIN.' }, ADMIN)).status, 200);
+  assert.equal((await post(`/api/admin/help-requests/${q.id}/answer`, { admin_note: 'again' }, ADMIN)).status, 409);
 });
